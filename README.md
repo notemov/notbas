@@ -26,3 +26,5 @@ Programı kapatırsanız CABLE OUTPUT'tan ses alamazsınız.
 ⚠️ UYARI
 BU PROGRAMI İNDİRİNCE BİLGİSAYARINA BİR ŞEYLER OLURSA SORUMLULUK TAMAMEN SENİNDİR.
 kullanmak istemiyorsan sil gitsin.
+ama istersen açık kaynak kodlarını alırsın metin belgesi oluşturup kaynak kodlarını içine atarsın sonra metin belgesini adını notmod.py yaparsın tıkladığında çalışır
+ama bu sadece paython ile çalışır paython sürümünün 3.8 üzeri olması gerek.
