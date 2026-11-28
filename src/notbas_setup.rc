@@ -1,0 +1,4 @@
+101 RCDATA "build\\notbas.exe"
+102 RCDATA "build\\notbas_apo.dll"
+103 RCDATA "NotBas_Baslat.bat"
+104 RCDATA "LICENSE"

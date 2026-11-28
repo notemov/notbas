@@ -1,0 +1,13 @@
+build/
+*.exe
+*.dll
+*.obj
+*.lib
+*.exp
+*.res
+*.pdb
+*.ilk
+*.user
+*.ini
+kaynak.kodlari.txt
+.vs/
