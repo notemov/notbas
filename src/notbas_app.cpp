@@ -611,9 +611,34 @@ int RunInstallCli(const std::wstring& guid, std::wstring& outMsg) {
     }
 
     CreateDirectoryW(NOTBAS_PROGRAM_DIR, nullptr);
-    if (!CopyFileW(srcDll.c_str(), NOTBAS_APO_DEST_DLL, FALSE)) {
-        outMsg = L"notbas ses motoru kopyalanamadı (Hata: " + std::to_wstring(GetLastError()) + L").";
-        return 3;
+    if (!EqualsIgnoreCase(srcDll, NOTBAS_APO_DEST_DLL)) {
+        if (!CopyFileW(srcDll.c_str(), NOTBAS_APO_DEST_DLL, FALSE)) {
+            DWORD err = GetLastError();
+            if (err == ERROR_SHARING_VIOLATION || err == ERROR_ACCESS_DENIED || err == ERROR_USER_MAPPED_FILE) {
+                std::wstring tmpErr;
+                SC_HANDLE hScm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE);
+                std::vector<std::wstring> stopped;
+                if (hScm) {
+                    StopServiceAndDependents(hScm, L"AudioEndpointBuilder", stopped);
+                    CloseServiceHandle(hScm);
+                }
+                TerminateLingeringAudiodg();
+                std::wstring oldDll = std::wstring(NOTBAS_APO_DEST_DLL) + L".old";
+                DeleteFileW(oldDll.c_str());
+                if (!CopyFileW(srcDll.c_str(), NOTBAS_APO_DEST_DLL, FALSE)) {
+                    if (MoveFileExW(NOTBAS_APO_DEST_DLL, oldDll.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+                        MoveFileExW(oldDll.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+                    }
+                    if (!CopyFileW(srcDll.c_str(), NOTBAS_APO_DEST_DLL, FALSE)) {
+                        outMsg = L"notbas ses motoru kopyalanamadı (Hata: " + std::to_wstring(GetLastError()) + L").";
+                        return 3;
+                    }
+                }
+            } else {
+                outMsg = L"notbas ses motoru kopyalanamadı (Hata: " + std::to_wstring(err) + L").";
+                return 3;
+            }
+        }
     }
 
     ApplySddlToPath(NOTBAS_PROGRAM_DIR, L"D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;OICI;GRGX;;;LS)(A;OICI;GRGX;;;BU)(A;OICI;GRGX;;;AC)(A;OICI;GRGX;;;S-1-15-2-2)");

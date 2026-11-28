@@ -20,6 +20,7 @@
 #include <functiondiscoverykeys_devpkey.h>
 #include <sddl.h>
 #include <aclapi.h>
+#include <winsvc.h>
 #include <tlhelp32.h>
 #include <shlwapi.h>
 #include <strsafe.h>
@@ -77,15 +78,123 @@ bool LoadEmbeddedResource(int resId, const BYTE*& outPtr, DWORD& outSize) {
     return true;
 }
 
-bool WriteResourceToFile(int resId, const wchar_t* destPath) {
+void TerminateLingeringAudiodg() {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return;
+    PROCESSENTRY32W pe{ sizeof(pe) };
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (_wcsicmp(pe.szExeFile, L"audiodg.exe") == 0) {
+                HANDLE hProc = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pe.th32ProcessID);
+                if (hProc) {
+                    TerminateProcess(hProc, 0);
+                    WaitForSingleObject(hProc, 3000);
+                    CloseHandle(hProc);
+                }
+            }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+}
+
+void StopServiceAndDependents(SC_HANDLE hScm, const wchar_t* svcName, std::vector<std::wstring>& stoppedList) {
+    SC_HANDLE hSvc = OpenServiceW(hScm, svcName, SERVICE_STOP | SERVICE_QUERY_STATUS | SERVICE_ENUMERATE_DEPENDENTS);
+    if (!hSvc) return;
+    DWORD needed = 0, count = 0;
+    EnumDependentServicesW(hSvc, SERVICE_ACTIVE, nullptr, 0, &needed, &count);
+    if (GetLastError() == ERROR_MORE_DATA && needed > 0) {
+        std::vector<BYTE> depBuf(needed);
+        if (EnumDependentServicesW(hSvc, SERVICE_ACTIVE, reinterpret_cast<LPENUM_SERVICE_STATUSW>(depBuf.data()), needed, &needed, &count)) {
+            auto* deps = reinterpret_cast<LPENUM_SERVICE_STATUSW>(depBuf.data());
+            for (DWORD i = 0; i < count; ++i) {
+                StopServiceAndDependents(hScm, deps[i].lpServiceName, stoppedList);
+            }
+        }
+    }
+    SERVICE_STATUS ss{};
+    if (QueryServiceStatus(hSvc, &ss) && ss.dwCurrentState != SERVICE_STOPPED) {
+        ControlService(hSvc, SERVICE_CONTROL_STOP, &ss);
+        ULONGLONG t0 = GetTickCount64();
+        while (ss.dwCurrentState != SERVICE_STOPPED && (GetTickCount64() - t0) < 10000) {
+            Sleep(120);
+            if (!QueryServiceStatus(hSvc, &ss)) break;
+        }
+        bool exists = false;
+        for (const auto& s : stoppedList) {
+            if (_wcsicmp(s.c_str(), svcName) == 0) { exists = true; break; }
+        }
+        if (!exists) stoppedList.push_back(svcName);
+    }
+    CloseServiceHandle(hSvc);
+}
+
+std::vector<std::wstring> StopAudioEngineForUpgrade() {
+    std::vector<std::wstring> stopped;
+    SC_HANDLE hScm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE);
+    if (hScm) {
+        StopServiceAndDependents(hScm, L"AudioEndpointBuilder", stopped);
+        CloseServiceHandle(hScm);
+    }
+    TerminateLingeringAudiodg();
+    return stopped;
+}
+
+void StartAudioEngineAfterUpgrade(const std::vector<std::wstring>& stoppedServices) {
+    SC_HANDLE hScm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!hScm) return;
+    auto startSvc = [&](const wchar_t* name) {
+        SC_HANDLE hS = OpenServiceW(hScm, name, SERVICE_START | SERVICE_QUERY_STATUS);
+        if (!hS) return;
+        SERVICE_STATUS ss{};
+        StartServiceW(hS, 0, nullptr);
+        ULONGLONG t0 = GetTickCount64();
+        while (QueryServiceStatus(hS, &ss) && ss.dwCurrentState != SERVICE_RUNNING && (GetTickCount64() - t0) < 10000) {
+            Sleep(120);
+        }
+        CloseServiceHandle(hS);
+    };
+    startSvc(L"AudioEndpointBuilder");
+    startSvc(L"Audiosrv");
+    for (auto it = stoppedServices.rbegin(); it != stoppedServices.rend(); ++it) {
+        if (_wcsicmp(it->c_str(), L"AudioEndpointBuilder") != 0 && _wcsicmp(it->c_str(), L"Audiosrv") != 0) {
+            startSvc(it->c_str());
+        }
+    }
+    CloseServiceHandle(hScm);
+}
+
+bool WriteResourceToFile(int resId, const wchar_t* destPath, DWORD* outWinErr = nullptr) {
     const BYTE* ptr = nullptr;
     DWORD sz = 0;
-    if (!LoadEmbeddedResource(resId, ptr, sz)) return false;
+    if (!LoadEmbeddedResource(resId, ptr, sz)) {
+        if (outWinErr) *outWinErr = ERROR_RESOURCE_DATA_NOT_FOUND;
+        return false;
+    }
+
+    std::wstring oldPath = std::wstring(destPath) + L".old";
+    DeleteFileW(oldPath.c_str());
+    SetFileAttributesW(destPath, FILE_ATTRIBUTE_NORMAL);
+
     HANDLE hFile = CreateFileW(destPath, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (hFile == INVALID_HANDLE_VALUE) return false;
+    if (hFile == INVALID_HANDLE_VALUE) {
+        DWORD err = GetLastError();
+        if (err == ERROR_SHARING_VIOLATION || err == ERROR_ACCESS_DENIED || err == ERROR_USER_MAPPED_FILE) {
+            if (MoveFileExW(destPath, oldPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+                MoveFileExW(oldPath.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+                hFile = CreateFileW(destPath, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                err = (hFile == INVALID_HANDLE_VALUE) ? GetLastError() : 0;
+            }
+        }
+        if (hFile == INVALID_HANDLE_VALUE) {
+            if (outWinErr) *outWinErr = err;
+            return false;
+        }
+    }
     DWORD written = 0;
     BOOL ok = WriteFile(hFile, ptr, sz, &written, nullptr);
+    DWORD wrErr = ok ? 0 : GetLastError();
     CloseHandle(hFile);
+    if (outWinErr) *outWinErr = wrErr;
     return ok && written == sz;
 }
 
@@ -283,6 +392,22 @@ int ExtractToDirectory(const std::wstring& dir) {
     return 0;
 }
 
+int TestLockedReplace(const std::wstring& dir) {
+    CreateDirectoryW(dir.c_str(), nullptr);
+    std::wstring dllPath = dir + L"\\notbas_apo.dll";
+    DWORD err = 0;
+    if (!WriteResourceToFile(RES_NOTBAS_DLL, dllPath.c_str(), &err)) return 1;
+
+    // Hold shared read+delete lock (identical to LoadLibrary/audiodg mapping semantics)
+    HANDLE hLock = CreateFileW(dllPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hLock == INVALID_HANDLE_VALUE) return 2;
+
+    bool replaced = WriteResourceToFile(RES_NOTBAS_DLL, dllPath.c_str(), &err);
+    CloseHandle(hLock);
+    DeleteFileW((dllPath + L".old").c_str());
+    return replaced ? 0 : 3;
+}
+
 int PerformElevatedInstall(bool mkDesktop, bool mkStartMenu, bool autoConnectMic, std::wstring& outErr) {
     if (!IsUserAnAdmin()) {
         outErr = L"Kurulum için yönetici izni gereklidir.";
@@ -292,24 +417,45 @@ int PerformElevatedInstall(bool mkDesktop, bool mkStartMenu, bool autoConnectMic
     TerminateRunningNotBas();
     Sleep(200);
 
+    // Unload existing notbas_apo.dll from audiodg.exe cleanly before overwriting
+    std::vector<std::wstring> stoppedAudio;
+    if (GetFileAttributesW(INST_DLL_PATH) != INVALID_FILE_ATTRIBUTES) {
+        stoppedAudio = StopAudioEngineForUpgrade();
+    }
+
     CreateDirectoryW(INSTALL_DIR, nullptr);
-    if (!WriteResourceToFile(RES_NOTBAS_EXE,  INST_EXE_PATH) ||
-        !WriteResourceToFile(RES_NOTBAS_DLL,  INST_DLL_PATH) ||
-        !WriteResourceToFile(RES_START_BAT,   INST_BAT_PATH) ||
-        !WriteResourceToFile(RES_LICENSE_TXT, INST_LIC_PATH)) {
-        outErr = L"Program dosyaları C:\\Program Files\\NotBas konumuna yazılamadı.";
+    DWORD ioErr = 0;
+    if (!WriteResourceToFile(RES_NOTBAS_EXE,  INST_EXE_PATH, &ioErr) ||
+        !WriteResourceToFile(RES_NOTBAS_DLL,  INST_DLL_PATH, &ioErr) ||
+        !WriteResourceToFile(RES_START_BAT,   INST_BAT_PATH, &ioErr) ||
+        !WriteResourceToFile(RES_LICENSE_TXT, INST_LIC_PATH, &ioErr)) {
+        if (!stoppedAudio.empty()) StartAudioEngineAfterUpgrade(stoppedAudio);
+        outErr = L"Program dosyaları C:\\Program Files\\NotBas konumuna yazılamadı (Win32 Hata: " + std::to_wstring(ioErr) + L").";
         return 11;
     }
 
     wchar_t selfPath[MAX_PATH]{};
     GetModuleFileNameW(nullptr, selfPath, MAX_PATH);
-    CopyFileW(selfPath, UNINST_EXE_PATH, FALSE);
+    if (_wcsicmp(selfPath, UNINST_EXE_PATH) != 0) {
+        if (!CopyFileW(selfPath, UNINST_EXE_PATH, FALSE)) {
+            std::wstring oldUn = std::wstring(UNINST_EXE_PATH) + L".old";
+            DeleteFileW(oldUn.c_str());
+            MoveFileExW(UNINST_EXE_PATH, oldUn.c_str(), MOVEFILE_REPLACE_EXISTING);
+            MoveFileExW(oldUn.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+            CopyFileW(selfPath, UNINST_EXE_PATH, FALSE);
+        }
+    }
 
     ApplySddlToPath(INSTALL_DIR, L"D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;OICI;GRGX;;;LS)(A;OICI;GRGX;;;BU)(A;OICI;GRGX;;;AC)(A;OICI;GRGX;;;S-1-15-2-2)");
     ApplySddlToPath(INST_DLL_PATH, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGX;;;LS)(A;;GRGX;;;BU)(A;;GRGX;;;AC)(A;;GRGX;;;S-1-15-2-2)");
 
     CreateDirectoryW(NOTBAS_DATA_DIR, nullptr);
     ApplySddlToPath(NOTBAS_DATA_DIR, L"D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;OICI;GRGWGX;;;LS)(A;OICI;GRGWGX;;;BU)(A;OICI;GRGWGX;;;AC)(A;OICI;GRGWGX;;;S-1-15-2-2)");
+
+    if (!stoppedAudio.empty()) {
+        StartAudioEngineAfterUpgrade(stoppedAudio);
+        Sleep(300);
+    }
 
     if (autoConnectMic) {
         MicCandidate defMic{}, commMic{};
@@ -783,6 +929,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         }
         if (cmd == L"--extract-to" && argc >= 3) {
             int rc = ExtractToDirectory(argv[2]);
+            LocalFree(argv);
+            CoUninitialize();
+            return rc;
+        }
+        if (cmd == L"--test-locked-replace" && argc >= 3) {
+            int rc = TestLockedReplace(argv[2]);
             LocalFree(argv);
             CoUninitialize();
             return rc;
