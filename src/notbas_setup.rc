@@ -1,4 +1,38 @@
-101 RCDATA "build\\notbas.exe"
-102 RCDATA "build\\notbas_apo.dll"
-103 RCDATA "NotBas_Baslat.bat"
-104 RCDATA "LICENSE"
+#pragma code_page(65001)
+#include <winresrc.h>
+
+1 ICON "..\\assets\\notbas.ico"
+101 RCDATA "..\\build\\notbas.exe"
+102 RCDATA "..\\build\\notbas_apo.dll"
+103 RCDATA "..\\NotBas_Baslat.bat"
+104 RCDATA "..\\LICENSE"
+105 RCDATA "..\\assets\\logo_mark.png"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION 2,2,0,0
+ PRODUCTVERSION 2,2,0,0
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS 0x40004L
+ FILETYPE 0x1L
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "041f04b0"
+        BEGIN
+            VALUE "CompanyName", "notemov"
+            VALUE "FileDescription", "notbas v2 Kurulum Sihirbazi"
+            VALUE "FileVersion", "2.2.0.0"
+            VALUE "InternalName", "NotBas_Kurulum.exe"
+            VALUE "LegalCopyright", "Copyright (c) 2026 notemov (MIT License)"
+            VALUE "OriginalFilename", "NotBas_Kurulum.exe"
+            VALUE "ProductName", "notbas Kurulum"
+            VALUE "ProductVersion", "2.2.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x041f, 1200
+    END
+END

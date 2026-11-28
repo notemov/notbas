@@ -25,6 +25,7 @@
 #include <aclapi.h>
 #include <winsvc.h>
 #include <tlhelp32.h>
+#include <shlwapi.h>
 #include <strsafe.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -42,6 +43,7 @@
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "shlwapi.lib")
 #pragma comment(lib, "uuid.lib")
 
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
@@ -927,32 +929,28 @@ void FillRoundRect(Gdiplus::Graphics& g, float x, float y, float w, float h, flo
     }
 }
 
-HICON CreateNotBasTrayIcon() {
-    Gdiplus::Bitmap bmp(32, 32, PixelFormat32bppARGB);
-    {
-        Gdiplus::Graphics g(&bmp);
-        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-        Gdiplus::GraphicsPath path;
-        AddRoundedRect(path, 1, 1, 30, 30, 8);
-        Gdiplus::LinearGradientBrush br(Gdiplus::Point(0, 0), Gdiplus::Point(32, 32),
-            Gdiplus::Color(255, 99, 102, 241), Gdiplus::Color(255, 56, 189, 248));
-        g.FillPath(&br, &path);
-        Gdiplus::FontFamily ff(L"Segoe UI");
-        Gdiplus::Font fn(&ff, 19, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-        Gdiplus::SolidBrush whiteBr({ 255, 255, 255, 255 });
-        Gdiplus::StringFormat sf;
-        sf.SetAlignment(Gdiplus::StringAlignmentCenter);
-        sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-        g.DrawString(L"N", -1, &fn, Gdiplus::RectF(0, 0, 32, 32), &sf, &whiteBr);
+Gdiplus::Image* LoadEmbeddedLogoImage(HINSTANCE hInst, int resId) {
+    HRSRC hRes = FindResourceW(hInst, MAKEINTRESOURCEW(resId), RT_RCDATA);
+    if (!hRes) return nullptr;
+    DWORD sz = SizeofResource(hInst, hRes);
+    HGLOBAL hMem = LoadResource(hInst, hRes);
+    if (!hMem || sz == 0) return nullptr;
+    const BYTE* ptr = static_cast<const BYTE*>(LockResource(hMem));
+    if (!ptr) return nullptr;
+    IStream* pStream = SHCreateMemStream(ptr, sz);
+    if (!pStream) return nullptr;
+    Gdiplus::Image* img = Gdiplus::Image::FromStream(pStream, FALSE);
+    pStream->Release();
+    if (img && img->GetLastStatus() != Gdiplus::Ok) {
+        delete img;
+        return nullptr;
     }
-    HICON hIcon = nullptr;
-    bmp.GetHICON(&hIcon);
-    return hIcon;
+    return img;
 }
 
 class NotBasModernApp {
 public:
-    bool Init(HINSTANCE hInst) {
+    bool Init(HINSTANCE hInst, bool startMinimized = false) {
         m_hInst = hInst;
         INITCOMMONCONTROLSEX icc{ sizeof(icc), ICC_STANDARD_CLASSES };
         InitCommonControlsEx(&icc);
@@ -963,7 +961,9 @@ public:
         m_hEditBgBrush  = CreateSolidBrush(RGB(15, 23, 42));
         m_hComboBgBrush = CreateSolidBrush(RGB(18, 27, 46));
         m_hFontCtrl     = CreateFontW(15, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-        m_hTrayIcon     = CreateNotBasTrayIcon();
+        m_hTrayIcon     = static_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(1), IMAGE_ICON, 32, 32, 0));
+        m_hSmallIcon    = static_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(1), IMAGE_ICON, 16, 16, 0));
+        m_pLogoImg      = LoadEmbeddedLogoImage(hInst, 105);
 
         InitBuiltinProfiles();
         OpenSharedState();
@@ -975,7 +975,7 @@ public:
         wc.hbrBackground = nullptr;
         wc.hCursor       = LoadCursorW(nullptr, IDC_ARROW);
         wc.hIcon         = m_hTrayIcon ? m_hTrayIcon : LoadIconW(nullptr, IDI_APPLICATION);
-        wc.hIconSm       = wc.hIcon;
+        wc.hIconSm       = m_hSmallIcon ? m_hSmallIcon : wc.hIcon;
         RegisterClassExW(&wc);
 
         RECT wr{ 0, 0, WND_W, WND_H };
@@ -995,8 +995,8 @@ public:
         BOOL dark = TRUE;
         DwmSetWindowAttribute(m_hwnd, 20, &dark, sizeof(dark));
 
-        ShowWindow(m_hwnd, SW_SHOW);
-        UpdateWindow(m_hwnd);
+        ShowWindow(m_hwnd, startMinimized ? SW_HIDE : SW_SHOW);
+        if (!startMinimized) UpdateWindow(m_hwnd);
         return true;
     }
 
@@ -1028,9 +1028,11 @@ public:
     ~NotBasModernApp() {
         RemoveTrayIcon();
         CloseSharedState();
+        if (m_pLogoImg) { delete m_pLogoImg; m_pLogoImg = nullptr; }
         if (m_hEditBgBrush) DeleteObject(m_hEditBgBrush);
         if (m_hComboBgBrush) DeleteObject(m_hComboBgBrush);
         if (m_hFontCtrl) DeleteObject(m_hFontCtrl);
+        if (m_hSmallIcon) DestroyIcon(m_hSmallIcon);
         if (m_hTrayIcon) DestroyIcon(m_hTrayIcon);
         if (m_gdipToken) Gdiplus::GdiplusShutdown(m_gdipToken);
     }
@@ -1398,15 +1400,20 @@ private:
             Gdiplus::SolidBrush subBr({ 255, 148, 163, 184 });
 
             // 1. Header
-            Gdiplus::GraphicsPath logoPath;
-            AddRoundedRect(logoPath, 20, 18, 42, 42, 12);
-            Gdiplus::LinearGradientBrush logoGrad(Gdiplus::Point(20, 18), Gdiplus::Point(62, 60),
-                Gdiplus::Color(255, 99, 102, 241), Gdiplus::Color(255, 56, 189, 248));
-            g.FillPath(&logoGrad, &logoPath);
             Gdiplus::StringFormat sfCenter;
             sfCenter.SetAlignment(Gdiplus::StringAlignmentCenter);
             sfCenter.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-            g.DrawString(L"N", -1, &fLogo, Gdiplus::RectF(20, 18, 42, 42), &sfCenter, &whiteBr);
+            if (m_pLogoImg) {
+                g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+                g.DrawImage(m_pLogoImg, 20.0f, 18.0f, 42.0f, 42.0f);
+            } else {
+                Gdiplus::GraphicsPath logoPath;
+                AddRoundedRect(logoPath, 20, 18, 42, 42, 12);
+                Gdiplus::LinearGradientBrush logoGrad(Gdiplus::Point(20, 18), Gdiplus::Point(62, 60),
+                    Gdiplus::Color(255, 99, 102, 241), Gdiplus::Color(255, 56, 189, 248));
+                g.FillPath(&logoGrad, &logoPath);
+                g.DrawString(L"N", -1, &fLogo, Gdiplus::RectF(20, 18, 42, 42), &sfCenter, &whiteBr);
+            }
 
             g.DrawString(L"notbas", -1, &fLogo, Gdiplus::PointF(74, 16), &whiteBr);
             FillRoundRect(g, 152, 21, 30, 20, 6, { 255, 37, 48, 79 });
@@ -2365,6 +2372,8 @@ private:
     HBRUSH m_hComboBgBrush = nullptr;
     HFONT m_hFontCtrl = nullptr;
     HICON m_hTrayIcon = nullptr;
+    HICON m_hSmallIcon = nullptr;
+    Gdiplus::Image* m_pLogoImg = nullptr;
     bool m_trayAdded = false;
     bool m_shownTrayHint = false;
     bool m_forceExit = false;
@@ -2414,13 +2423,15 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
+    bool startMinimized = false;
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argv && argc >= 2) {
         std::wstring cmd = argv[1];
         bool quiet = false;
-        for (int i = 2; i < argc; ++i) {
+        for (int i = 1; i < argc; ++i) {
             if (_wcsicmp(argv[i], L"--quiet") == 0) quiet = true;
+            if (_wcsicmp(argv[i], L"--tray") == 0 || _wcsicmp(argv[i], L"--minimized") == 0) startMinimized = true;
         }
         if (cmd == L"--install-guid" && argc >= 3) {
             std::wstring msg;
@@ -2454,7 +2465,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
 
     NotBasModernApp app;
     int rc = 1;
-    if (app.Init(hInst)) {
+    if (app.Init(hInst, startMinimized)) {
         rc = app.Run();
     }
 

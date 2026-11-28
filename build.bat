@@ -10,7 +10,9 @@ cl /nologo /O2 /EHsc /MT /utf-8 /W3 /LD src\notbas_apo.cpp /Fe:build\notbas_apo.
 if errorlevel 1 exit /b 1
 
 echo [2/4] Compiling notbas.exe ...
-cl /nologo /O2 /EHsc /MT /utf-8 /W3 src\notbas_app.cpp /Fe:build\notbas.exe /Fo:build\ /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED
+rc /nologo /i . /fo build\notbas_app.res src\notbas_app.rc
+if errorlevel 1 exit /b 1
+cl /nologo /O2 /EHsc /MT /utf-8 /W3 src\notbas_app.cpp build\notbas_app.res /Fe:build\notbas.exe /Fo:build\ /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED
 if errorlevel 1 exit /b 1
 
 echo [3/4] Compiling test_apo.exe ...

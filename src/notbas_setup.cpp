@@ -21,6 +21,7 @@
 #include <sddl.h>
 #include <aclapi.h>
 #include <tlhelp32.h>
+#include <shlwapi.h>
 #include <strsafe.h>
 #include <string>
 #include <vector>
@@ -35,6 +36,7 @@
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "shlwapi.lib")
 #pragma comment(lib, "uuid.lib")
 
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
@@ -45,6 +47,7 @@ static constexpr int RES_NOTBAS_EXE  = 101;
 static constexpr int RES_NOTBAS_DLL  = 102;
 static constexpr int RES_START_BAT   = 103;
 static constexpr int RES_LICENSE_TXT = 104;
+static constexpr int RES_LOGO_PNG    = 105;
 
 static const wchar_t* INSTALL_DIR      = L"C:\\Program Files\\NotBas";
 static const wchar_t* INST_EXE_PATH    = L"C:\\Program Files\\NotBas\\notbas.exe";
@@ -53,6 +56,7 @@ static const wchar_t* INST_BAT_PATH    = L"C:\\Program Files\\NotBas\\NotBas_Bas
 static const wchar_t* INST_LIC_PATH    = L"C:\\Program Files\\NotBas\\LICENSE";
 static const wchar_t* UNINST_EXE_PATH  = L"C:\\Program Files\\NotBas\\unins_notbas.exe";
 static const wchar_t* REG_UNINST_KEY   = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\NotBas";
+static const wchar_t* REG_RUN_KEY      = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run";
 static const wchar_t* SETUP_WND_CLASS  = L"NotBasV2SetupWnd";
 
 struct MicCandidate {
@@ -132,7 +136,7 @@ std::wstring ExtractGuidFromEndpointId(const std::wstring& id) {
     return id;
 }
 
-std::vector<MicCandidate> GetCaptureMics(MicCandidate* outDefault = nullptr) {
+std::vector<MicCandidate> GetCaptureMics(MicCandidate* outDefault = nullptr, MicCandidate* outComm = nullptr) {
     std::vector<MicCandidate> list;
     IMMDeviceEnumerator* pEnum = nullptr;
     if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&pEnum))) || !pEnum) return list;
@@ -164,6 +168,13 @@ std::vector<MicCandidate> GetCaptureMics(MicCandidate* outDefault = nullptr) {
             pDef->Release();
         }
     }
+    if (outComm) {
+        IMMDevice* pComm = nullptr;
+        if (SUCCEEDED(pEnum->GetDefaultAudioEndpoint(eCapture, eCommunications, &pComm)) && pComm) {
+            *outComm = readDev(pComm);
+            pComm->Release();
+        }
+    }
 
     IMMDeviceCollection* pCol = nullptr;
     if (SUCCEEDED(pEnum->EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE, &pCol)) && pCol) {
@@ -180,6 +191,19 @@ std::vector<MicCandidate> GetCaptureMics(MicCandidate* outDefault = nullptr) {
     }
     pEnum->Release();
     return list;
+}
+
+void ConfigureUserAutostart(bool enable) {
+    HKEY hRun = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, REG_RUN_KEY, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &hRun, nullptr) == ERROR_SUCCESS) {
+        if (enable) {
+            std::wstring cmd = std::wstring(L"\"") + INST_EXE_PATH + L"\" --tray";
+            RegSetValueExW(hRun, L"NotBas", 0, REG_SZ, reinterpret_cast<const BYTE*>(cmd.c_str()), static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t)));
+        } else {
+            RegDeleteValueW(hRun, L"NotBas");
+        }
+        RegCloseKey(hRun);
+    }
 }
 
 bool CreateShortcut(const std::wstring& lnkPath, const std::wstring& targetPath, const std::wstring& args, const std::wstring& workDir, const std::wstring& desc) {
@@ -241,11 +265,12 @@ std::wstring GetStartMenuDirPath() {
 
 int VerifyEmbeddedResources() {
     const BYTE* p = nullptr;
-    DWORD s1 = 0, s2 = 0, s3 = 0, s4 = 0;
-    if (!LoadEmbeddedResource(RES_NOTBAS_EXE, p, s1) || s1 < 100000) return 1;
-    if (!LoadEmbeddedResource(RES_NOTBAS_DLL, p, s2) || s2 < 50000) return 2;
-    if (!LoadEmbeddedResource(RES_START_BAT,  p, s3) || s3 < 10) return 3;
+    DWORD s1 = 0, s2 = 0, s3 = 0, s4 = 0, s5 = 0;
+    if (!LoadEmbeddedResource(RES_NOTBAS_EXE,  p, s1) || s1 < 100000) return 1;
+    if (!LoadEmbeddedResource(RES_NOTBAS_DLL,  p, s2) || s2 < 50000) return 2;
+    if (!LoadEmbeddedResource(RES_START_BAT,   p, s3) || s3 < 10) return 3;
     if (!LoadEmbeddedResource(RES_LICENSE_TXT, p, s4) || s4 < 400) return 4;
+    if (!LoadEmbeddedResource(RES_LOGO_PNG,    p, s5) || s5 < 1000) return 5;
     return 0;
 }
 
@@ -287,14 +312,18 @@ int PerformElevatedInstall(bool mkDesktop, bool mkStartMenu, bool autoConnectMic
     ApplySddlToPath(NOTBAS_DATA_DIR, L"D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;OICI;GRGWGX;;;LS)(A;OICI;GRGWGX;;;BU)(A;OICI;GRGWGX;;;AC)(A;OICI;GRGWGX;;;S-1-15-2-2)");
 
     if (autoConnectMic) {
-        MicCandidate defMic{};
-        auto allMics = GetCaptureMics(&defMic);
+        MicCandidate defMic{}, commMic{};
+        auto allMics = GetCaptureMics(&defMic, &commMic);
         if (defMic.guid.empty() && !allMics.empty()) defMic = allMics[0];
         if (!defMic.guid.empty()) {
             DWORD rc = 0;
             if (!RunChildAndWait(INST_EXE_PATH, L"--install-guid \"" + defMic.guid + L"\" --quiet", rc) || rc != 0) {
                 outErr = L"Mikrofon ses motoruna otomatik bağlanamadı (Kod: " + std::to_wstring(rc) + L").\nKurulumdan sonra uygulama içinden 'Mikrofona Bağla' diyebilirsiniz.";
             }
+        }
+        if (!commMic.guid.empty() && _wcsicmp(commMic.guid.c_str(), defMic.guid.c_str()) != 0) {
+            DWORD rc2 = 0;
+            RunChildAndWait(INST_EXE_PATH, L"--install-guid \"" + commMic.guid + L"\" --quiet", rc2);
         }
     }
 
@@ -321,16 +350,22 @@ int PerformElevatedInstall(bool mkDesktop, bool mkStartMenu, bool autoConnectMic
         auto setDword = [&](const wchar_t* name, DWORD v) {
             RegSetValueExW(hUninst, name, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&v), sizeof(v));
         };
+        SYSTEMTIME st{};
+        GetLocalTime(&st);
+        wchar_t dateStr[16];
+        StringCchPrintfW(dateStr, 16, L"%04u%02u%02u", st.wYear, st.wMonth, st.wDay);
+
         setStr(L"DisplayName", L"notbas v2");
-        setStr(L"DisplayVersion", L"2.1.0");
+        setStr(L"DisplayVersion", L"2.2.0");
         setStr(L"Publisher", L"notemov");
+        setStr(L"InstallDate", dateStr);
         setStr(L"InstallLocation", INSTALL_DIR);
         setStr(L"DisplayIcon", INST_EXE_PATH);
         setStr(L"UninstallString", std::wstring(L"\"") + UNINST_EXE_PATH + L"\" --uninstall");
         setStr(L"URLInfoAbout", L"https://github.com/notemov/notbas");
         setDword(L"NoModify", 1);
         setDword(L"NoRepair", 1);
-        setDword(L"EstimatedSize", 1024);
+        setDword(L"EstimatedSize", 1200);
         RegCloseKey(hUninst);
     }
 
@@ -402,27 +437,19 @@ void FillRoundRect(Gdiplus::Graphics& g, float x, float y, float w, float h, flo
     }
 }
 
-HICON CreateSetupIcon() {
-    Gdiplus::Bitmap bmp(32, 32, PixelFormat32bppARGB);
-    {
-        Gdiplus::Graphics g(&bmp);
-        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-        Gdiplus::GraphicsPath path;
-        AddRoundRect(path, 1, 1, 30, 30, 8);
-        Gdiplus::LinearGradientBrush br(Gdiplus::Point(0, 0), Gdiplus::Point(32, 32),
-            Gdiplus::Color(255, 16, 185, 129), Gdiplus::Color(255, 99, 102, 241));
-        g.FillPath(&br, &path);
-        Gdiplus::FontFamily ff(L"Segoe UI");
-        Gdiplus::Font fn(&ff, 19, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
-        Gdiplus::SolidBrush whiteBr({ 255, 255, 255, 255 });
-        Gdiplus::StringFormat sf;
-        sf.SetAlignment(Gdiplus::StringAlignmentCenter);
-        sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-        g.DrawString(L"N", -1, &fn, Gdiplus::RectF(0, 0, 32, 32), &sf, &whiteBr);
+Gdiplus::Image* LoadEmbeddedLogoImage(HINSTANCE hInst, int resId) {
+    const BYTE* ptr = nullptr;
+    DWORD sz = 0;
+    if (!LoadEmbeddedResource(resId, ptr, sz)) return nullptr;
+    IStream* pStream = SHCreateMemStream(ptr, sz);
+    if (!pStream) return nullptr;
+    Gdiplus::Image* img = Gdiplus::Image::FromStream(pStream, FALSE);
+    pStream->Release();
+    if (img && img->GetLastStatus() != Gdiplus::Ok) {
+        delete img;
+        return nullptr;
     }
-    HICON hIcon = nullptr;
-    bmp.GetHICON(&hIcon);
-    return hIcon;
+    return img;
 }
 
 class NotBasSetupWindow {
@@ -431,13 +458,15 @@ public:
         m_hInst = hInst;
         Gdiplus::GdiplusStartupInput gsi;
         Gdiplus::GdiplusStartup(&m_gdipToken, &gsi, nullptr);
-        m_hIcon = CreateSetupIcon();
+        m_hIcon      = static_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(1), IMAGE_ICON, 32, 32, 0));
+        m_hSmallIcon = static_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(1), IMAGE_ICON, 16, 16, 0));
+        m_pLogoImg   = LoadEmbeddedLogoImage(hInst, RES_LOGO_PNG);
 
         MicCandidate def{};
         auto mics = GetCaptureMics(&def);
         if (!def.name.empty()) m_detectedMic = def.name;
         else if (!mics.empty()) m_detectedMic = mics[0].name;
-        else m_detectedMic = L"Aktif mikrofon bulunamadı (daha sonra bağlanabilir)";
+        else m_detectedMic = L"Aktif mikrofon bulunamadı (kurulum sonrası seçilebilir)";
 
         WNDCLASSEXW wc{ sizeof(wc) };
         wc.lpfnWndProc   = StaticWndProc;
@@ -445,7 +474,7 @@ public:
         wc.lpszClassName = SETUP_WND_CLASS;
         wc.hCursor       = LoadCursorW(nullptr, IDC_ARROW);
         wc.hIcon         = m_hIcon ? m_hIcon : LoadIconW(nullptr, IDI_APPLICATION);
-        wc.hIconSm       = wc.hIcon;
+        wc.hIconSm       = m_hSmallIcon ? m_hSmallIcon : wc.hIcon;
         RegisterClassExW(&wc);
 
         RECT wr{ 0, 0, WND_W, WND_H };
@@ -474,13 +503,15 @@ public:
     }
 
     ~NotBasSetupWindow() {
+        if (m_pLogoImg) { delete m_pLogoImg; m_pLogoImg = nullptr; }
+        if (m_hSmallIcon) DestroyIcon(m_hSmallIcon);
         if (m_hIcon) DestroyIcon(m_hIcon);
         if (m_gdipToken) Gdiplus::GdiplusShutdown(m_gdipToken);
     }
 
 private:
     static constexpr int WND_W = 540;
-    static constexpr int WND_H = 420;
+    static constexpr int WND_H = 468;
 
     static LRESULT CALLBACK StaticWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         NotBasSetupWindow* self = nullptr;
@@ -520,12 +551,13 @@ private:
         return DefWindowProcW(m_hwnd, msg, wp, lp);
     }
 
-    RECT RcChkDesktop()   const { return { 24, 188, 496, 218 }; }
-    RECT RcChkStartMenu() const { return { 24, 222, 496, 252 }; }
-    RECT RcChkAutoMic()   const { return { 24, 256, 496, 286 }; }
-    RECT RcChkLaunch()    const { return { 24, 290, 496, 320 }; }
-    RECT RcBtnInstall()   const { return { 24, 344, 360, 392 }; }
-    RECT RcBtnCancel()    const { return { 374, 344, 516, 392 }; }
+    RECT RcChkDesktop()   const { return { 24, 186, 504, 216 }; }
+    RECT RcChkStartMenu() const { return { 24, 218, 504, 248 }; }
+    RECT RcChkAutoMic()   const { return { 24, 250, 504, 280 }; }
+    RECT RcChkAutostart() const { return { 24, 282, 504, 312 }; }
+    RECT RcChkLaunch()    const { return { 24, 314, 504, 344 }; }
+    RECT RcBtnInstall()   const { return { 24, 392, 360, 440 }; }
+    RECT RcBtnCancel()    const { return { 374, 392, 516, 440 }; }
 
     void OnMouseMove(int x, int y) {
         POINT pt{ x, y };
@@ -535,7 +567,8 @@ private:
         else if (PtInRect(&RcChkDesktop(), pt)) h = 3;
         else if (PtInRect(&RcChkStartMenu(), pt)) h = 4;
         else if (PtInRect(&RcChkAutoMic(), pt)) h = 5;
-        else if (PtInRect(&RcChkLaunch(), pt)) h = 6;
+        else if (PtInRect(&RcChkAutostart(), pt)) h = 6;
+        else if (PtInRect(&RcChkLaunch(), pt)) h = 7;
         if (h != m_hoverId) {
             m_hoverId = h;
             InvalidateRect(m_hwnd, nullptr, FALSE);
@@ -548,6 +581,7 @@ private:
         if (PtInRect(&RcChkDesktop(), pt))   { m_mkDesktop = !m_mkDesktop; InvalidateRect(m_hwnd, nullptr, FALSE); }
         else if (PtInRect(&RcChkStartMenu(), pt)) { m_mkStartMenu = !m_mkStartMenu; InvalidateRect(m_hwnd, nullptr, FALSE); }
         else if (PtInRect(&RcChkAutoMic(), pt))   { m_autoMic = !m_autoMic; InvalidateRect(m_hwnd, nullptr, FALSE); }
+        else if (PtInRect(&RcChkAutostart(), pt)) { m_autostart = !m_autostart; InvalidateRect(m_hwnd, nullptr, FALSE); }
         else if (PtInRect(&RcChkLaunch(), pt))    { m_launchAfter = !m_launchAfter; InvalidateRect(m_hwnd, nullptr, FALSE); }
         else if (PtInRect(&RcBtnCancel(), pt))    { DestroyWindow(m_hwnd); }
         else if (PtInRect(&RcBtnInstall(), pt))   { RunInstallFlow(); }
@@ -555,6 +589,7 @@ private:
 
     void RunInstallFlow() {
         m_installing = true;
+        m_progress = 0.20f;
         m_statusText = L"Kurulum hazırlanıyor... Lütfen yönetici iznini onaylayın.";
         InvalidateRect(m_hwnd, nullptr, FALSE);
         UpdateWindow(m_hwnd);
@@ -580,11 +615,13 @@ private:
             sei.nShow = SW_HIDE;
             if (!ShellExecuteExW(&sei)) {
                 m_installing = false;
+                m_progress = 0.0f;
                 m_statusText = L"Kurulum iptal edildi.";
                 InvalidateRect(m_hwnd, nullptr, FALSE);
                 return;
             }
             if (sei.hProcess) {
+                m_progress = 0.55f;
                 m_statusText = L"notbas kuruluyor ve ses motoru mikrofona bağlanıyor...";
                 InvalidateRect(m_hwnd, nullptr, FALSE);
                 UpdateWindow(m_hwnd);
@@ -596,6 +633,8 @@ private:
 
         m_installing = false;
         if (exitCode == 0) {
+            ConfigureUserAutostart(m_autostart);
+            m_progress = 1.0f;
             if (m_launchAfter) {
                 ShellExecuteW(nullptr, L"open", INST_EXE_PATH, nullptr, INSTALL_DIR, SW_SHOWNORMAL);
                 DestroyWindow(m_hwnd);
@@ -604,6 +643,7 @@ private:
                 InvalidateRect(m_hwnd, nullptr, FALSE);
             }
         } else {
+            m_progress = 0.0f;
             m_statusText = L"Kurulum sırasında hata oluştu (Kod: " + std::to_wstring(exitCode) + L").";
             InvalidateRect(m_hwnd, nullptr, FALSE);
         }
@@ -634,15 +674,21 @@ private:
             Gdiplus::SolidBrush subBr({ 255, 148, 163, 184 });
             Gdiplus::SolidBrush accentBr({ 255, 56, 189, 248 });
 
-            Gdiplus::GraphicsPath lp;
-            AddRoundRect(lp, 24, 20, 44, 44, 12);
-            Gdiplus::LinearGradientBrush lgrad(Gdiplus::Point(24, 20), Gdiplus::Point(68, 64),
-                Gdiplus::Color(255, 16, 185, 129), Gdiplus::Color(255, 99, 102, 241));
-            g.FillPath(&lgrad, &lp);
             Gdiplus::StringFormat sfC;
             sfC.SetAlignment(Gdiplus::StringAlignmentCenter);
             sfC.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-            g.DrawString(L"N", -1, &fTitle, Gdiplus::RectF(24, 20, 44, 44), &sfC, &whiteBr);
+
+            if (m_pLogoImg) {
+                g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+                g.DrawImage(m_pLogoImg, 24.0f, 20.0f, 44.0f, 44.0f);
+            } else {
+                Gdiplus::GraphicsPath lp;
+                AddRoundRect(lp, 24, 20, 44, 44, 12);
+                Gdiplus::LinearGradientBrush lgrad(Gdiplus::Point(24, 20), Gdiplus::Point(68, 64),
+                    Gdiplus::Color(255, 16, 185, 129), Gdiplus::Color(255, 99, 102, 241));
+                g.FillPath(&lgrad, &lp);
+                g.DrawString(L"N", -1, &fTitle, Gdiplus::RectF(24, 20, 44, 44), &sfC, &whiteBr);
+            }
 
             g.DrawString(L"notbas v2 Kurulum Sihirbazı", -1, &fTitle, Gdiplus::PointF(80, 18), &whiteBr);
             g.DrawString(L"Sanal Mikrofonsuz  •  MIT Lisanslı Yerel Ses & Bas Stüdyosu", -1, &fSub, Gdiplus::PointF(81, 44), &subBr);
@@ -667,12 +713,17 @@ private:
 
             drawChk(RcChkDesktop(),   m_mkDesktop,   L"Masaüstüne kısayol oluştur", 3);
             drawChk(RcChkStartMenu(), m_mkStartMenu, L"Başlat Menüsü'ne ve Program Ekle/Kaldır'a ekle", 4);
-            drawChk(RcChkAutoMic(),   m_autoMic,     L"Varsayılan mikrofona ses motorunu otomatik bağla", 5);
-            drawChk(RcChkLaunch(),    m_launchAfter, L"Kurulum tamamlanınca notbas'ı otomatik aç", 6);
+            drawChk(RcChkAutoMic(),   m_autoMic,     L"Varsayılan mikrofonlara ses motorunu otomatik bağla", 5);
+            drawChk(RcChkAutostart(), m_autostart,   L"Windows açılışında sistem tepsisinde başlat", 6);
+            drawChk(RcChkLaunch(),    m_launchAfter, L"Kurulum tamamlanınca notbas'ı otomatik aç", 7);
 
+            FillRoundRect(g, 24, 372, 492, 6, 3, { 255, 20, 28, 47 });
+            if (m_progress > 0.0f) {
+                FillRoundRect(g, 24, 372, 492.0f * m_progress, 6, 3, { 255, 16, 185, 129 });
+            }
             if (!m_statusText.empty()) {
                 Gdiplus::SolidBrush stBr({ 255, 52, 211, 153 });
-                g.DrawString(m_statusText.c_str(), -1, &fSub, Gdiplus::PointF(24, 322), &stBr);
+                g.DrawString(m_statusText.c_str(), -1, &fSub, Gdiplus::PointF(24, 349), &stBr);
             }
 
             RECT ri = RcBtnInstall(), rc = RcBtnCancel();
@@ -700,12 +751,16 @@ private:
     HWND m_hwnd = nullptr;
     ULONG_PTR m_gdipToken = 0;
     HICON m_hIcon = nullptr;
+    HICON m_hSmallIcon = nullptr;
+    Gdiplus::Image* m_pLogoImg = nullptr;
     std::wstring m_detectedMic;
     std::wstring m_statusText;
+    float m_progress = 0.0f;
     int m_hoverId = 0;
     bool m_mkDesktop = true;
     bool m_mkStartMenu = true;
     bool m_autoMic = true;
+    bool m_autostart = true;
     bool m_launchAfter = true;
     bool m_installing = false;
 };
@@ -767,6 +822,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                 }
             }
             if (rc == 0) {
+                ConfigureUserAutostart(true);
                 ShellExecuteW(nullptr, L"open", INST_EXE_PATH, nullptr, INSTALL_DIR, SW_SHOWNORMAL);
             }
             LocalFree(argv);
@@ -776,6 +832,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         if (cmd == L"--uninstall") {
             int ans = MessageBoxW(nullptr, L"notbas v2 bilgisayarınızdan kaldırılsın mı?\nMikrofon ses ayarları orijinal haline geri yüklenecektir.", L"notbas v2 Kaldır", MB_YESNO | MB_ICONQUESTION);
             if (ans == IDYES) {
+                ConfigureUserAutostart(false);
                 wchar_t selfPath[MAX_PATH]{};
                 GetModuleFileNameW(nullptr, selfPath, MAX_PATH);
                 if (IsUserAnAdmin()) {
