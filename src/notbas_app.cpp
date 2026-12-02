@@ -36,6 +36,7 @@
 
 #include "shared_state.h"
 #include "version.h"
+#include "install_log.h"
 
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
@@ -671,6 +672,17 @@ void ProbeEngineOnGuid(const std::wstring& guid, bool& outNormalOk, bool& outRaw
                     if (SUCCEEDED(outLastHr) && pwfx) {
                         outLastHr = pClient2->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 1000000, 0, pwfx, nullptr);
                         if (SUCCEEDED(outLastHr)) {
+                            // IAudioEffectsManager only exists on Windows 11 22H2+. On Windows 10 (and with some
+                            // drivers) the engine's own heartbeat is the proof that audio flows through notbas.
+                            // Other apps may already stream through notbas on another mic, so compare against a
+                            // baseline taken over the same interval without our stream.
+                            NotBasSharedState b0{}, b1{}, before{};
+                            LONGLONG baseline = 0;
+                            if (ReadStateSnapshot(b0)) {
+                                Sleep(260);
+                                if (ReadStateSnapshot(b1)) baseline = b1.apo_heartbeat - b0.apo_heartbeat;
+                            }
+                            const bool haveBefore = ReadStateSnapshot(before);
                             IAudioEffectsManager* pMgr = nullptr;
                             if (SUCCEEDED(pClient2->GetService(__uuidof(IAudioEffectsManager), reinterpret_cast<void**>(&pMgr))) && pMgr) {
                                 AUDIO_EFFECT* pFx = nullptr;
@@ -684,8 +696,13 @@ void ProbeEngineOnGuid(const std::wstring& guid, bool& outNormalOk, bool& outRaw
                                 pMgr->Release();
                             }
                             pClient2->Start();
-                            Sleep(220);
+                            Sleep(260);
                             pClient2->Stop();
+                            NotBasSharedState after{};
+                            if (!okFlag && haveBefore && ReadStateSnapshot(after) &&
+                                (after.apo_heartbeat - before.apo_heartbeat) > baseline + 8) {
+                                okFlag = true;
+                            }
                         }
                         CoTaskMemFree(pwfx);
                     }
@@ -713,12 +730,9 @@ void CleanupOldNotModIfUnused() {
     RegDeleteTreeW(HKEY_LOCAL_MACHINE, k2);
 }
 
-int RunInstallCli(const std::wstring& guid, std::wstring& outMsg) {
-    if (guid.empty()) {
-        outMsg = L"Geçersiz mikrofon kimliği.";
-        return 1;
-    }
-
+// Stage 1 (once per run): engine DLL in place, ACLs, state file, COM/APO registration, audiodg policy.
+int PrepareEngineInstall(std::wstring& outMsg, bool& dgChanged) {
+    dgChanged = false;
     std::wstring srcDll = GetExeDir() + L"\\notbas_apo.dll";
     if (GetFileAttributesW(srcDll.c_str()) == INVALID_FILE_ATTRIBUTES) {
         outMsg = L"notbas ses motoru dosyası bulunamadı:\n" + srcDll;
@@ -794,7 +808,6 @@ int RunInstallCli(const std::wstring& guid, std::wstring& outMsg) {
         return 6;
     }
 
-    bool dgChanged = false;
     HKEY hAudioKey = nullptr;
     if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, REG_AUDIO_KEY, 0, nullptr, 0, KEY_READ | KEY_SET_VALUE, nullptr, &hAudioKey, nullptr) == ERROR_SUCCESS) {
         DWORD prev = 0, psz = sizeof(prev), pt = 0;
@@ -812,7 +825,46 @@ int RunInstallCli(const std::wstring& guid, std::wstring& outMsg) {
         RegSetValueExW(hAudioKey, L"DisableProtectedAudioDG", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&one), sizeof(one));
         RegCloseKey(hAudioKey);
     }
+    NotBasLog(L"engine prepared (dll registered, audiodg policy " + std::wstring(dgChanged ? L"changed" : L"unchanged") + L")");
+    return 0;
+}
 
+void ClearDeviceFailCounters(const std::wstring& guid) {
+    DWORD zero = 0;
+    wchar_t propsPath[256];
+    StringCchPrintfW(propsPath, 256, REG_MM_PROPS_FMT, guid.c_str());
+    HKEY hProps = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, propsPath, 0, KEY_READ | KEY_SET_VALUE, &hProps) == ERROR_SUCCESS) {
+        RegSetValueExW(hProps, PKEY_DISABLE_SYSFX, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&zero), sizeof(zero));
+        for (int idx : { 8, 9, 31, 32, 33, 34, 35 }) {
+            ResetDwordIfPresent(hProps, (L"{b3f8fa53-0004-438e-9003-51a46e139bfc}," + std::to_wstring(idx)).c_str(), 0);
+        }
+        RegCloseKey(hProps);
+    }
+}
+
+// Second chance for drivers that ignore endpoint effects: move notbas from the EFX slot to the SFX slot.
+void FallbackGuidToSfx(const std::wstring& guid, bool hasCompSfx) {
+    wchar_t fxPath[256];
+    StringCchPrintfW(fxPath, 256, REG_MM_CAPTURE_FMT, guid.c_str());
+    std::wstring backupIni = GetBackupFilePath(guid);
+    HKEY hFx = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, fxPath, 0, KEY_READ | KEY_SET_VALUE, &hFx) == ERROR_SUCCESS) {
+        DWORD zero = 0;
+        RestoreRegValue(hFx, PKEY_FX_EFX_VAL, L"EfxSingle", backupIni);
+        RestoreRegValue(hFx, PKEY_COMP_EFX_VAL, L"EfxComp", backupIni);
+        RestoreRegValue(hFx, PKEY_EFX_MODES_VAL, L"EfxModes", backupIni);
+        AttachClsidToSlot(hFx, PKEY_FX_SFX_VAL, PKEY_COMP_SFX_VAL, PKEY_SFX_MODES_VAL, hasCompSfx, false);
+        RegSetValueExW(hFx, PKEY_DISABLE_SYSFX, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&zero), sizeof(zero));
+        RegCloseKey(hFx);
+    }
+    ClearDeviceFailCounters(guid);
+    NotBasLog(L"  " + guid + L": endpoint effect not picked up, switched to SFX slot");
+}
+
+// Stage 2 (per mic, no audio restart): attach notbas as endpoint effect (EFX + RAW), backing up the original slots.
+int LinkGuidRegistry(const std::wstring& guid, std::wstring& outMsg, bool& hasCompSfx) {
+    hasCompSfx = false;
     wchar_t fxPath[256];
     StringCchPrintfW(fxPath, 256, REG_MM_CAPTURE_FMT, guid.c_str());
     HKEY hFx = nullptr;
@@ -822,6 +874,7 @@ int RunInstallCli(const std::wstring& guid, std::wstring& outMsg) {
     }
     if (rerr != ERROR_SUCCESS) {
         outMsg = L"Mikrofon ses efekti ayarlarına erişilemedi (Kod: " + std::to_wstring(rerr) + L").";
+        NotBasLog(L"  " + guid + L": FxProperties open/create failed, error " + std::to_wstring(rerr));
         return 7;
     }
 
@@ -868,7 +921,7 @@ int RunInstallCli(const std::wstring& guid, std::wstring& outMsg) {
 
     DWORD t = 0, b = 0;
     bool hasCompEfx = (RegQueryValueExW(hFx, PKEY_COMP_EFX_VAL, nullptr, &t, nullptr, &b) == ERROR_SUCCESS && b > 0);
-    bool hasCompSfx = (RegQueryValueExW(hFx, PKEY_COMP_SFX_VAL, nullptr, &t, nullptr, &b) == ERROR_SUCCESS && b > 0);
+    hasCompSfx = (RegQueryValueExW(hFx, PKEY_COMP_SFX_VAL, nullptr, &t, nullptr, &b) == ERROR_SUCCESS && b > 0);
 
     // Phase 1: Try Endpoint Effects (EFX + MODE_RAW) first so RAW capture streams can also pass through
     AttachClsidToSlot(hFx, PKEY_FX_EFX_VAL, PKEY_COMP_EFX_VAL, PKEY_EFX_MODES_VAL, hasCompEfx, true);
@@ -884,24 +937,23 @@ int RunInstallCli(const std::wstring& guid, std::wstring& outMsg) {
         RegSetValueExW(hFx, PKEY_FX_ASSOC_VAL, 0, REG_SZ, reinterpret_cast<const BYTE*>(KSNODETYPE_MIC_STR), static_cast<DWORD>((wcslen(KSNODETYPE_MIC_STR) + 1) * sizeof(wchar_t)));
     }
     RegCloseKey(hFx);
+    ClearDeviceFailCounters(guid);
+    NotBasLog(L"  " + guid + L": linked as endpoint effect");
+    return 0;
+}
 
-    auto clearDeviceFailCounters = [&]() {
-        wchar_t propsPath[256];
-        StringCchPrintfW(propsPath, 256, REG_MM_PROPS_FMT, guid.c_str());
-        HKEY hProps = nullptr;
-        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, propsPath, 0, KEY_READ | KEY_SET_VALUE, &hProps) == ERROR_SUCCESS) {
-            RegSetValueExW(hProps, PKEY_DISABLE_SYSFX, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&zero), sizeof(zero));
-            ResetDwordIfPresent(hProps, L"{b3f8fa53-0004-438e-9003-51a46e139bfc},8", 0);
-            ResetDwordIfPresent(hProps, L"{b3f8fa53-0004-438e-9003-51a46e139bfc},9", 0);
-            ResetDwordIfPresent(hProps, L"{b3f8fa53-0004-438e-9003-51a46e139bfc},31", 0);
-            ResetDwordIfPresent(hProps, L"{b3f8fa53-0004-438e-9003-51a46e139bfc},32", 0);
-            ResetDwordIfPresent(hProps, L"{b3f8fa53-0004-438e-9003-51a46e139bfc},33", 0);
-            ResetDwordIfPresent(hProps, L"{b3f8fa53-0004-438e-9003-51a46e139bfc},34", 0);
-            ResetDwordIfPresent(hProps, L"{b3f8fa53-0004-438e-9003-51a46e139bfc},35", 0);
-            RegCloseKey(hProps);
-        }
-    };
-    clearDeviceFailCounters();
+int RunInstallCli(const std::wstring& guid, std::wstring& outMsg) {
+    if (guid.empty()) {
+        outMsg = L"Geçersiz mikrofon kimliği.";
+        return 1;
+    }
+    NotBasLog(L"--install-guid " + guid + L" (" + NotBasWindowsVersion() + L")");
+    bool dgChanged = false;
+    int rc = PrepareEngineInstall(outMsg, dgChanged);
+    if (rc != 0) { NotBasLog(L"prepare failed rc=" + std::to_wstring(rc) + L": " + outMsg); return rc; }
+    bool hasCompSfx = false;
+    rc = LinkGuidRegistry(guid, outMsg, hasCompSfx);
+    if (rc != 0) return rc;
     CleanupOldNotModIfUnused();
 
     std::wstring svcErr;
@@ -913,17 +965,12 @@ int RunInstallCli(const std::wstring& guid, std::wstring& outMsg) {
 
     // Fallback to SFX within the same elevated call if this USB/hardware driver ignored EFX
     if (!normalOk && !rawOk && probeHr != AUDCLNT_E_DEVICE_IN_USE) {
-        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, fxPath, 0, KEY_READ | KEY_SET_VALUE, &hFx) == ERROR_SUCCESS) {
-            RestoreRegValue(hFx, PKEY_FX_EFX_VAL, L"EfxSingle", backupIni);
-            RestoreRegValue(hFx, PKEY_COMP_EFX_VAL, L"EfxComp", backupIni);
-            RestoreRegValue(hFx, PKEY_EFX_MODES_VAL, L"EfxModes", backupIni);
-            AttachClsidToSlot(hFx, PKEY_FX_SFX_VAL, PKEY_COMP_SFX_VAL, PKEY_SFX_MODES_VAL, hasCompSfx, false);
-            RegSetValueExW(hFx, PKEY_DISABLE_SYSFX, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&zero), sizeof(zero));
-            RegCloseKey(hFx);
-        }
-        clearDeviceFailCounters();
+        FallbackGuidToSfx(guid, hasCompSfx);
         RestartAudioEngineCleanly(svcErr);
+        ProbeEngineOnGuid(guid, normalOk, rawOk, probeHr);
     }
+    NotBasLog(L"  probe: normal=" + std::to_wstring(normalOk) + L" raw=" + std::to_wstring(rawOk) + L" hr=0x" +
+              [&] { wchar_t b[16]; swprintf_s(b, L"%08X", static_cast<unsigned>(probeHr)); return std::wstring(b); }());
 
     outMsg = L"notbas ses motoru seçili mikrofona bağlandı!";
     if (rawOk) {
@@ -934,6 +981,71 @@ int RunInstallCli(const std::wstring& guid, std::wstring& outMsg) {
     }
     if (!svcErr.empty()) outMsg += L"\n" + svcErr;
     return 0;
+}
+
+// Installer path: link notbas to EVERY active microphone in one pass (one audio-service restart, then a
+// verification per mic, SFX fallback only where needed), so whatever mic the user picks in Discord/OBS/a game
+// already carries the effects. Exit code: 0 = at least one mic verified or linked, 8 = no microphone, else failure.
+int RunInstallAllCli(std::wstring& outMsg) {
+    NotBasLog(L"--install-all (" + NotBasWindowsVersion() + L", notbas " NOTBAS_VERSION_WSTR L")");
+    bool dgChanged = false;
+    int rc = PrepareEngineInstall(outMsg, dgChanged);
+    if (rc != 0) { NotBasLog(L"prepare failed rc=" + std::to_wstring(rc) + L": " + outMsg); return rc; }
+
+    auto mics = EnumerateActiveMicrophones();
+    NotBasLog(L"active microphones: " + std::to_wstring(mics.size()));
+    if (mics.empty()) {
+        outMsg = L"Aktif mikrofon bulunamadı. Mikrofonu takıp notbas içinden 'Mikrofona Bağla' diyebilirsiniz.";
+        return 8;
+    }
+
+    struct Item { std::wstring guid, name; bool linked = false, compSfx = false, ok = false, raw = false; HRESULT hr = S_OK; };
+    std::vector<Item> items;
+    for (const auto& m : mics) {
+        Item it;
+        it.guid = m.guid;
+        it.name = m.friendlyName;
+        std::wstring err;
+        NotBasLog(L"linking " + m.friendlyName + L" " + m.guid);
+        it.linked = (LinkGuidRegistry(m.guid, err, it.compSfx) == 0);
+        items.push_back(it);
+    }
+    CleanupOldNotModIfUnused();
+
+    std::wstring svcErr;
+    RestartAudioEngineCleanly(svcErr);
+    if (!svcErr.empty()) NotBasLog(L"audio restart: " + svcErr);
+
+    bool anyFallback = false;
+    for (auto& it : items) {
+        if (!it.linked) continue;
+        ProbeEngineOnGuid(it.guid, it.ok, it.raw, it.hr);
+        if (!it.ok && !it.raw && it.hr != AUDCLNT_E_DEVICE_IN_USE) {
+            FallbackGuidToSfx(it.guid, it.compSfx);
+            anyFallback = true;
+        }
+    }
+    if (anyFallback) {
+        RestartAudioEngineCleanly(svcErr);
+        for (auto& it : items) {
+            if (it.linked && !it.ok && !it.raw && it.hr != AUDCLNT_E_DEVICE_IN_USE) ProbeEngineOnGuid(it.guid, it.ok, it.raw, it.hr);
+        }
+    }
+
+    int linkedCount = 0, verified = 0;
+    outMsg.clear();
+    for (const auto& it : items) {
+        if (it.linked) ++linkedCount;
+        if (it.ok || it.raw) ++verified;
+        wchar_t hrBuf[16];
+        swprintf_s(hrBuf, L"%08X", static_cast<unsigned>(it.hr));
+        NotBasLog(L"  result " + it.name + L": linked=" + std::to_wstring(it.linked) + L" verified=" + std::to_wstring(it.ok || it.raw) +
+                  L" raw=" + std::to_wstring(it.raw) + L" hr=0x" + hrBuf);
+        outMsg += (it.ok || it.raw ? L"✓ " : (it.linked ? L"• " : L"✗ ")) + it.name + L"\n";
+    }
+    NotBasLog(L"install-all done: linked " + std::to_wstring(linkedCount) + L"/" + std::to_wstring(items.size()) +
+              L", verified " + std::to_wstring(verified));
+    return linkedCount > 0 ? 0 : 7;
 }
 
 // Removes notbas (and the legacy NotMod CLSID) from one endpoint, restoring the backed-up FX slots.
@@ -3101,10 +3213,24 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             int rc = RunUninstallCli(argv[2], msg);
             return finishCli(rc, msg);
         }
+        if (cmd == L"--install-all") {
+            std::wstring msg;
+            int rc = RunInstallAllCli(msg);
+            return finishCli(rc, msg);
+        }
         if (cmd == L"--uninstall-all") {
             std::wstring msg;
             int rc = RunUninstallAllCli(msg);
             return finishCli(rc, msg);
+        }
+        if (cmd == L"--probe-guid" && argc >= 3) {
+            // Diagnostics: 1 = engine active on normal streams, 2 = on RAW streams, 4 = mic busy (exclusive use)
+            bool n = false, r = false;
+            HRESULT hr = S_OK;
+            ProbeEngineOnGuid(argv[2], n, r, hr);
+            LocalFree(argv);
+            CoUninitialize();
+            return (n ? 1 : 0) | (r ? 2 : 0) | (hr == AUDCLNT_E_DEVICE_IN_USE ? 4 : 0);
         }
         if (cmd == L"--version") {
             LocalFree(argv);

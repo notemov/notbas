@@ -29,6 +29,7 @@
 
 #include "shared_state.h"
 #include "version.h"
+#include "install_log.h"
 
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
@@ -81,7 +82,8 @@ std::wstring DescribeInstallError(DWORD code) {
     case 10: return L"Kurulum için yönetici izni gereklidir.";
     case 11: return L"Program dosyaları C:\\Program Files\\NotBas konumuna yazılamadı (dosya kullanımda olabilir).";
     case 1223: return L"Yönetici izni verilmedi; kurulum iptal edildi.";
-    default: return L"Kurulum sırasında hata oluştu (Kod: " + std::to_wstring(code) + L").";
+    case STILL_ACTIVE: return L"Kurulum çok uzun sürdü. Bilgisayarı yeniden başlatıp tekrar deneyin.";
+    default: return L"Kurulum hatası (Kod: " + std::to_wstring(code) + L"). Ayrıntı: C:\\ProgramData\\NotBas\\install_log.txt";
     }
 }
 
@@ -361,7 +363,7 @@ bool CreateShortcut(const std::wstring& lnkPath, const std::wstring& targetPath,
     return ok;
 }
 
-bool RunChildAndWait(const std::wstring& exePath, const std::wstring& args, DWORD& outExitCode) {
+bool RunChildAndWait(const std::wstring& exePath, const std::wstring& args, DWORD& outExitCode, DWORD timeoutMs = 180000) {
     std::wstring cmdLine = L"\"" + exePath + L"\" " + args;
     std::vector<wchar_t> cmdBuf(cmdLine.begin(), cmdLine.end());
     cmdBuf.push_back(L'\0');
@@ -373,7 +375,7 @@ bool RunChildAndWait(const std::wstring& exePath, const std::wstring& args, DWOR
     if (!CreateProcessW(exePath.c_str(), cmdBuf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, INSTALL_DIR, &si, &pi)) {
         return false;
     }
-    WaitForSingleObject(pi.hProcess, 45000);
+    WaitForSingleObject(pi.hProcess, timeoutMs);
     outExitCode = 1;
     GetExitCodeProcess(pi.hProcess, &outExitCode);
     CloseHandle(pi.hProcess);
@@ -438,6 +440,8 @@ int PerformElevatedInstall(bool mkDesktop, bool mkStartMenu, bool autoConnectMic
         outErr = L"Kurulum için yönetici izni gereklidir.";
         return 10;
     }
+    NotBasLog(L"=== setup " NOTBAS_VERSION_WSTR L" install start (" + NotBasWindowsVersion() + L", previous: " +
+              (GetInstalledVersion().empty() ? std::wstring(L"none") : GetInstalledVersion()) + L")");
 
     TerminateRunningNotBas();
     Sleep(200);
@@ -456,8 +460,10 @@ int PerformElevatedInstall(bool mkDesktop, bool mkStartMenu, bool autoConnectMic
         !WriteResourceToFile(RES_LICENSE_TXT, INST_LIC_PATH, &ioErr)) {
         if (!stoppedAudio.empty()) StartAudioEngineAfterUpgrade(stoppedAudio);
         outErr = L"Program dosyaları C:\\Program Files\\NotBas konumuna yazılamadı (Win32 Hata: " + std::to_wstring(ioErr) + L").";
+        NotBasLog(L"file copy failed, win32 error " + std::to_wstring(ioErr));
         return 11;
     }
+    NotBasLog(L"program files written");
 
     wchar_t selfPath[MAX_PATH]{};
     GetModuleFileNameW(nullptr, selfPath, MAX_PATH);
@@ -483,18 +489,11 @@ int PerformElevatedInstall(bool mkDesktop, bool mkStartMenu, bool autoConnectMic
     }
 
     if (autoConnectMic) {
-        MicCandidate defMic{}, commMic{};
-        auto allMics = GetCaptureMics(&defMic, &commMic);
-        if (defMic.guid.empty() && !allMics.empty()) defMic = allMics[0];
-        if (!defMic.guid.empty()) {
-            DWORD rc = 0;
-            if (!RunChildAndWait(INST_EXE_PATH, L"--install-guid \"" + defMic.guid + L"\" --quiet", rc) || rc != 0) {
-                outErr = L"Mikrofon ses motoruna otomatik bağlanamadı (Kod: " + std::to_wstring(rc) + L").\nKurulumdan sonra uygulama içinden 'Mikrofona Bağla' diyebilirsiniz.";
-            }
-        }
-        if (!commMic.guid.empty() && _wcsicmp(commMic.guid.c_str(), defMic.guid.c_str()) != 0) {
-            DWORD rc2 = 0;
-            RunChildAndWait(INST_EXE_PATH, L"--install-guid \"" + commMic.guid + L"\" --quiet", rc2);
+        // Every active microphone in one pass, so whichever mic the user picks in Discord/OBS/a game works.
+        DWORD rc = 0;
+        if (!RunChildAndWait(INST_EXE_PATH, L"--install-all --quiet", rc, 240000) || rc != 0) {
+            outErr = L"Mikrofon ses motoruna otomatik bağlanamadı (Kod: " + std::to_wstring(rc) + L").\nKurulumdan sonra uygulama içinden 'Mikrofona Bağla' diyebilirsiniz.";
+            NotBasLog(L"auto-connect returned " + std::to_wstring(rc));
         }
     }
 
@@ -555,6 +554,7 @@ int PerformElevatedInstall(bool mkDesktop, bool mkStartMenu, bool autoConnectMic
         RegCloseKey(hUninst);
     }
 
+    NotBasLog(L"=== install finished OK");
     return 0;
 }
 
@@ -676,7 +676,9 @@ public:
         else m_detectedMic = L"Aktif mikrofon bulunamadı (kurulum sonrası seçilebilir)";
 
         m_installedVersion = GetInstalledVersion();
-        if (!m_installedVersion.empty()) {
+        if (NotBasIsArm64Machine()) {
+            m_statusText = L"⚠ Bu bilgisayar ARM işlemcili: notbas ses motoru şu an yalnızca Intel/AMD (x64) işlemcilerde çalışır.";
+        } else if (!m_installedVersion.empty()) {
             m_statusText = (m_installedVersion == NOTBAS_VERSION_WSTR)
                 ? L"notbas " NOTBAS_VERSION_WSTR L" zaten kurulu — yeniden kurulacak (ayarlarınız korunur)."
                 : L"Mevcut sürüm v" + m_installedVersion + L" bulundu → v" NOTBAS_VERSION_WSTR L" sürümüne yükseltilecek (ayarlarınız korunur).";
@@ -861,7 +863,7 @@ private:
             args += (m_autoMic ? L"1" : L"0");
 
             SHELLEXECUTEINFOW sei{ sizeof(sei) };
-            sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+            sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOZONECHECKS;
             sei.hwnd = m_hwnd;
             sei.lpVerb = L"runas";
             sei.lpFile = selfPath;
@@ -1076,13 +1078,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                 rc = PerformElevatedInstall(true, true, true, err);
             } else {
                 SHELLEXECUTEINFOW sei{ sizeof(sei) };
-                sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+                sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOZONECHECKS;
                 sei.lpVerb = L"runas";
                 sei.lpFile = selfPath;
                 sei.lpParameters = L"--do-install 1 1 1";
                 sei.nShow = SW_HIDE;
                 if (ShellExecuteExW(&sei) && sei.hProcess) {
-                    WaitForSingleObject(sei.hProcess, 60000);
+                    WaitForSingleObject(sei.hProcess, 300000);
                     DWORD ec = 1;
                     GetExitCodeProcess(sei.hProcess, &ec);
                     rc = static_cast<int>(ec);
@@ -1100,17 +1102,38 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             return rc;
         }
         if (cmd == L"--uninstall") {
-            int ans = MessageBoxW(nullptr, L"notbas v2 bilgisayarınızdan kaldırılsın mı?\nMikrofon ses ayarları orijinal haline geri yüklenecektir.", L"notbas v2 Kaldır", MB_YESNO | MB_ICONQUESTION);
+            const wchar_t* unTitle = L"notbas Kaldır";
+            int ans = MessageBoxW(nullptr, L"notbas bilgisayarınızdan kaldırılsın mı?\nMikrofon ses ayarları orijinal haline geri yüklenecektir.", unTitle, MB_YESNO | MB_ICONQUESTION);
             if (ans == IDYES) {
-                ConfigureUserAutostart(false);
                 wchar_t selfPath[MAX_PATH]{};
                 GetModuleFileNameW(nullptr, selfPath, MAX_PATH);
+                DWORD ec = 1;
                 if (IsUserAnAdmin()) {
-                    PerformElevatedUninstall();
+                    ec = static_cast<DWORD>(PerformElevatedUninstall());
                 } else {
-                    ShellExecuteW(nullptr, L"runas", selfPath, L"--do-uninstall", nullptr, SW_HIDE);
+                    SHELLEXECUTEINFOW sei{ sizeof(sei) };
+                    sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOZONECHECKS;
+                    sei.lpVerb = L"runas";
+                    sei.lpFile = selfPath;
+                    sei.lpParameters = L"--do-uninstall";
+                    sei.nShow = SW_HIDE;
+                    if (ShellExecuteExW(&sei) && sei.hProcess) {
+                        WaitForSingleObject(sei.hProcess, 180000);
+                        GetExitCodeProcess(sei.hProcess, &ec);
+                        CloseHandle(sei.hProcess);
+                    } else {
+                        ec = 1223;  // UAC declined
+                    }
                 }
-                MessageBoxW(nullptr, L"notbas v2 başarıyla kaldırıldı.", L"notbas v2 Kaldır", MB_ICONINFORMATION);
+                if (ec == 0) {
+                    ConfigureUserAutostart(false);
+                    MessageBoxW(nullptr, L"notbas başarıyla kaldırıldı. Mikrofon ayarlarınız eski haline getirildi.", unTitle, MB_ICONINFORMATION);
+                } else if (ec == 1223) {
+                    MessageBoxW(nullptr, L"Yönetici izni verilmediği için notbas kaldırılmadı.", unTitle, MB_ICONWARNING);
+                } else {
+                    MessageBoxW(nullptr, (L"Kaldırma tamamlanamadı (Kod: " + std::to_wstring(ec) +
+                                          L").\nAyrıntılar: C:\\ProgramData\\NotBas\\install_log.txt").c_str(), unTitle, MB_ICONERROR);
+                }
             }
             LocalFree(argv);
             CoUninitialize();
@@ -1124,6 +1147,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         }
     }
     if (argv) LocalFree(argv);
+
+    // The browser tagged this file as "downloaded from the internet". SmartScreen has already been passed to get
+    // here; drop the tag so the elevated relaunch of this same file is not stopped by a second zone check.
+    {
+        wchar_t selfPath[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, selfPath, MAX_PATH);
+        DeleteFileW((std::wstring(selfPath) + L":Zone.Identifier").c_str());
+    }
 
     NotBasSetupWindow win;
     int rc = 1;

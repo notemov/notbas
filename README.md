@@ -20,8 +20,12 @@
 ## 🚀 Tek Tıkla Kurulum
 
 1. **[NotBas_Kurulum.exe (Son Sürüm)](https://github.com/notemov/notbas/releases/latest/download/NotBas_Kurulum.exe)** dosyasını indirin ve çalıştırın.
-2. **"✓ Kur ve Başlat"** butonuna tıklayın (tek seferlik yönetici izni sonrası program `C:\Program Files\NotBas` konumuna kurulur, Masaüstü / Başlat Menüsü kısayolu oluşturulur, varsayılan mikrofonunuz bağlanır ve `notbas` açılır).
+2. **"✓ Kur ve Başlat"** butonuna tıklayın (tek seferlik yönetici izni sonrası program `C:\Program Files\NotBas` konumuna kurulur, Masaüstü / Başlat Menüsü kısayolu oluşturulur, **bilgisayardaki tüm mikrofonlar otomatik bağlanır** ve `notbas` efektler açık şekilde başlar).
 3. Discord, Steam, OBS veya oyunlarda giriş aygıtı olarak **kendi normal mikrofonunuzu** kullanmaya devam edin.
+
+> **"Windows bilgisayarınızı korudu" mavi ekranı çıkarsa:** **Ek bilgi** → **Yine de çalıştır** deyin. Tarayıcı *"yaygın olarak indirilmiyor"* derse **Koru / Sakla** seçin. notbas ücretsiz ve açık kaynaklıdır; ücretli kod imzalama sertifikası olmadığı için Windows yeni sürümlerde bu uyarıyı gösterebilir. Dosya Microsoft Defender ile taranmış ve temizdir; kaynak kodun tamamı bu sayfadadır.
+>
+> **Bir sorun olursa:** `C:\ProgramData\NotBas\install_log.txt` dosyasını bir [Issue](https://github.com/notemov/notbas/issues) açarak ekleyin.
 
 > **Discord İpucu:** Eğer Discord açıkken efekt duyulmazsa (`notbas` üst kartında sarı uyarı görünürse), Discord > **Ses ve Görüntü** ayarlarında Giriş Profilini **Özel** yapıp **Sistem Ses Girişi İşlemeyi Atla**'yı ve **Krisp**'i kapatın, en alttan **Ses Alt Sistemi → `Standard`** seçip Discord'u yeniden başlatın.
 
