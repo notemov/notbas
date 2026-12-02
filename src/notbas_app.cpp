@@ -27,6 +27,7 @@
 #include <tlhelp32.h>
 #include <shlwapi.h>
 #include <strsafe.h>
+#include <winhttp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
@@ -34,6 +35,7 @@
 #include <vector>
 
 #include "shared_state.h"
+#include "version.h"
 
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
@@ -45,10 +47,14 @@
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "shlwapi.lib")
 #pragma comment(lib, "uuid.lib")
+#pragma comment(lib, "winhttp.lib")
 
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
 namespace {
+
+static const wchar_t* APP_TITLE           = L"notbas v3";
+static const wchar_t* RELEASES_URL        = L"https://github.com/notemov/notbas/releases/latest";
 
 static const wchar_t* PKEY_FX_ASSOC_VAL   = L"{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},0";
 static const wchar_t* PKEY_FX_UI_CLSID    = L"{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},3";
@@ -87,8 +93,10 @@ enum ChildIds {
 
 static constexpr int HOTKEY_ID = 1;
 static constexpr UINT_PTR TIMER_UI_ID = 100;
-static constexpr UINT WM_NOTBAS_TRAY = WM_APP + 101;
-static constexpr UINT WM_NOTBAS_SHOW = WM_APP + 102;
+static constexpr UINT WM_NOTBAS_TRAY    = WM_APP + 101;
+static constexpr UINT WM_NOTBAS_SHOW    = WM_APP + 102;
+static constexpr UINT WM_NOTBAS_JOBDONE = WM_APP + 103;
+static constexpr UINT WM_NOTBAS_UPDATE  = WM_APP + 104;
 static constexpr UINT NOTBAS_TRAY_UID = 1;
 
 struct MicDeviceInfo {
@@ -114,7 +122,47 @@ struct EffectProfile {
     bool eq = false;
     bool bass = false;
     float bassDb = 0.0f;
+    bool pitch = false;
+    float pitchSemi = 0.0f;
+    bool robot = false;
+    float robotHz = 50.0f;
 };
+
+// Profile / live-state serialization: 17 '|' separated fields (v2 wrote the first 13).
+static const wchar_t* PROFILE_FMT_OUT = L"%.3f|%.3f|%.3f|%d|%.3f|%d|%.3f|%.3f|%d|%.4f|%d|%d|%.3f|%d|%.2f|%d|%.1f";
+static const wchar_t* PROFILE_FMT_IN  = L"%f|%f|%f|%d|%f|%d|%f|%f|%d|%f|%d|%d|%f|%d|%f|%d|%f";
+
+std::wstring SerializeProfile(const EffectProfile& p) {
+    wchar_t data[320];
+    StringCchPrintfW(data, 320, PROFILE_FMT_OUT,
+        p.gain, p.distortion, p.clipping, p.limiter ? 1 : 0, p.limiterThresh,
+        p.delay ? 1 : 0, p.delayTime, p.delayFb, p.gate ? 1 : 0, p.gateThresh,
+        p.eq ? 1 : 0, p.bass ? 1 : 0, p.bassDb,
+        p.pitch ? 1 : 0, p.pitchSemi, p.robot ? 1 : 0, p.robotHz);
+    return data;
+}
+
+bool ParseProfile(const wchar_t* data, EffectProfile& p) {
+    int lim = 0, del = 0, gate = 0, eq = 0, bass = 0, pitch = 0, robot = 0;
+    float semi = 0.0f, rhz = 50.0f;
+    int n = swscanf_s(data, PROFILE_FMT_IN,
+        &p.gain, &p.distortion, &p.clipping, &lim, &p.limiterThresh,
+        &del, &p.delayTime, &p.delayFb, &gate, &p.gateThresh,
+        &eq, &bass, &p.bassDb, &pitch, &semi, &robot, &rhz);
+    if (n < 13) return false;
+    p.limiter = (lim != 0);
+    p.delay = (del != 0);
+    p.gate = (gate != 0);
+    p.eq = (eq != 0);
+    p.bass = (bass != 0);
+    if (n >= 17) {
+        p.pitch = (pitch != 0);
+        p.pitchSemi = (semi < NOTBAS_PITCH_MIN) ? NOTBAS_PITCH_MIN : (semi > NOTBAS_PITCH_MAX ? NOTBAS_PITCH_MAX : semi);
+        p.robot = (robot != 0);
+        p.robotHz = (rhz < NOTBAS_ROBOT_MIN) ? NOTBAS_ROBOT_MIN : (rhz > NOTBAS_ROBOT_MAX ? NOTBAS_ROBOT_MAX : rhz);
+    }
+    return true;
+}
 
 // ── Utility helpers ───────────────────────────────────────────────────────────
 
@@ -285,6 +333,73 @@ std::vector<MicDeviceInfo> EnumerateActiveMicrophones() {
     }
     pEnum->Release();
     return result;
+}
+
+// Every capture endpoint Windows knows about (also unplugged / disabled ones), straight from the registry.
+std::vector<std::wstring> EnumerateAllCaptureGuids() {
+    std::vector<std::wstring> out;
+    HKEY hCap = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\MMDevices\\Audio\\Capture",
+                      0, KEY_ENUMERATE_SUB_KEYS, &hCap) != ERROR_SUCCESS) {
+        return out;
+    }
+    for (DWORD i = 0;; ++i) {
+        wchar_t name[128];
+        DWORD len = 128;
+        LONG rc = RegEnumKeyExW(hCap, i, name, &len, nullptr, nullptr, nullptr, nullptr);
+        if (rc == ERROR_NO_MORE_ITEMS) break;
+        if (rc == ERROR_SUCCESS && name[0] == L'{') out.push_back(name);
+    }
+    RegCloseKey(hCap);
+    return out;
+}
+
+bool IsNotBasLinkedAnywhere() {
+    for (const auto& g : EnumerateAllCaptureGuids()) {
+        if (IsClsidLinkedOnGuid(g, NOTBAS_APO_CLSID_STR)) return true;
+    }
+    return false;
+}
+
+// Plain read of the engine state file (works from any thread, no mapping kept open).
+bool ReadStateSnapshot(NotBasSharedState& out) {
+    HANDLE h = CreateFileW(NOTBAS_STATE_FILE, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD rd = 0;
+    BOOL ok = ReadFile(h, &out, sizeof(out), &rd, nullptr);
+    CloseHandle(h);
+    return ok && rd == sizeof(out) && out.magic == NOTBAS_STATE_MAGIC;
+}
+
+// The elevated CLI reports back to the GUI through C:\ProgramData\NotBas\last_result.txt:
+// line 1 = nonce chosen by the GUI, line 2 = exit code, rest = user-facing message.
+void WriteResultFile(const std::wstring& nonce, int rc, const std::wstring& msg) {
+    CreateDirectoryW(NOTBAS_DATA_DIR, nullptr);
+    HANDLE h = CreateFileW(NOTBAS_RESULT_FILE, GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    std::wstring body = std::wstring(1, static_cast<wchar_t>(0xFEFF)) + nonce + L"\n" + std::to_wstring(rc) + L"\n" + msg;
+    DWORD w = 0;
+    WriteFile(h, body.c_str(), static_cast<DWORD>(body.size() * sizeof(wchar_t)), &w, nullptr);
+    CloseHandle(h);
+}
+
+bool ReadResultFile(const std::wstring& nonce, int& rc, std::wstring& msg) {
+    HANDLE h = CreateFileW(NOTBAS_RESULT_FILE, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    std::vector<wchar_t> buf(16384, 0);
+    DWORD rd = 0;
+    ReadFile(h, buf.data(), static_cast<DWORD>((buf.size() - 1) * sizeof(wchar_t)), &rd, nullptr);
+    CloseHandle(h);
+    std::wstring s(buf.data(), rd / sizeof(wchar_t));
+    if (!s.empty() && s[0] == 0xFEFF) s.erase(0, 1);
+    size_t p1 = s.find(L'\n');
+    if (p1 == std::wstring::npos || s.substr(0, p1) != nonce) return false;
+    size_t p2 = s.find(L'\n', p1 + 1);
+    if (p2 == std::wstring::npos) return false;
+    rc = _wtoi(s.substr(p1 + 1, p2 - p1 - 1).c_str());
+    msg = s.substr(p2 + 1);
+    return true;
 }
 
 // ── Security & Audio Engine Service Helpers (Elevated CLI) ────────────────────
@@ -683,8 +798,15 @@ int RunInstallCli(const std::wstring& guid, std::wstring& outMsg) {
     HKEY hAudioKey = nullptr;
     if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, REG_AUDIO_KEY, 0, nullptr, 0, KEY_READ | KEY_SET_VALUE, nullptr, &hAudioKey, nullptr) == ERROR_SUCCESS) {
         DWORD prev = 0, psz = sizeof(prev), pt = 0;
-        if (RegQueryValueExW(hAudioKey, L"DisableProtectedAudioDG", nullptr, &pt, reinterpret_cast<BYTE*>(&prev), &psz) != ERROR_SUCCESS || prev != 1) {
+        const bool hadValue = (RegQueryValueExW(hAudioKey, L"DisableProtectedAudioDG", nullptr, &pt, reinterpret_cast<BYTE*>(&prev), &psz) == ERROR_SUCCESS && pt == REG_DWORD);
+        if (!hadValue || prev != 1) {
             dgChanged = true;
+        }
+        // Remember the original system value once, so a full uninstall can put Windows back exactly as it was.
+        wchar_t existing[32]{};
+        if (GetPrivateProfileStringW(L"System", L"DisableProtectedAudioDG", L"", existing, 32, NOTBAS_SYSBACKUP_INI) == 0) {
+            std::wstring v = hadValue ? std::to_wstring(prev) : std::wstring(L"__MISSING__");
+            WritePrivateProfileStringW(L"System", L"DisableProtectedAudioDG", v.c_str(), NOTBAS_SYSBACKUP_INI);
         }
         DWORD one = 1;
         RegSetValueExW(hAudioKey, L"DisableProtectedAudioDG", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&one), sizeof(one));
@@ -814,12 +936,9 @@ int RunInstallCli(const std::wstring& guid, std::wstring& outMsg) {
     return 0;
 }
 
-int RunUninstallCli(const std::wstring& guid, std::wstring& outMsg) {
-    if (guid.empty()) {
-        outMsg = L"Geçersiz mikrofon kimliği.";
-        return 1;
-    }
-
+// Removes notbas (and the legacy NotMod CLSID) from one endpoint, restoring the backed-up FX slots.
+// Does not restart the audio service.
+void UnlinkGuid(const std::wstring& guid) {
     wchar_t fxPath[256];
     StringCchPrintfW(fxPath, 256, REG_MM_CAPTURE_FMT, guid.c_str());
 
@@ -848,26 +967,70 @@ int RunUninstallCli(const std::wstring& guid, std::wstring& outMsg) {
         }
         RegCloseKey(hFx);
     }
+}
 
-    auto mics = EnumerateActiveMicrophones();
-    bool anyLeft = false;
-    for (const auto& m : mics) {
-        if (m.linked) { anyLeft = true; break; }
+void UnregisterEngineDll() {
+    if (GetFileAttributesW(NOTBAS_APO_DEST_DLL) == INVALID_FILE_ATTRIBUTES) return;
+    HMODULE hDll = LoadLibraryW(NOTBAS_APO_DEST_DLL);
+    if (hDll) {
+        using FnUnreg = HRESULT(STDAPICALLTYPE*)();
+        FnUnreg pUnreg = reinterpret_cast<FnUnreg>(GetProcAddress(hDll, "DllUnregisterServer"));
+        if (pUnreg) pUnreg();
+        FreeLibrary(hDll);
     }
-    if (!anyLeft && GetFileAttributesW(NOTBAS_APO_DEST_DLL) != INVALID_FILE_ATTRIBUTES) {
-        HMODULE hDll = LoadLibraryW(NOTBAS_APO_DEST_DLL);
-        if (hDll) {
-            using FnUnreg = HRESULT(STDAPICALLTYPE*)();
-            FnUnreg pUnreg = reinterpret_cast<FnUnreg>(GetProcAddress(hDll, "DllUnregisterServer"));
-            if (pUnreg) pUnreg();
-            FreeLibrary(hDll);
+}
+
+// Puts HKLM\...\Audio\DisableProtectedAudioDG back to the value recorded before notbas changed it.
+void RestoreSystemAudioSettings() {
+    wchar_t v[32]{};
+    if (GetPrivateProfileStringW(L"System", L"DisableProtectedAudioDG", L"", v, 32, NOTBAS_SYSBACKUP_INI) == 0) return;
+    HKEY hAudioKey = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, REG_AUDIO_KEY, 0, KEY_SET_VALUE, &hAudioKey) == ERROR_SUCCESS) {
+        if (wcscmp(v, L"__MISSING__") == 0) {
+            RegDeleteValueW(hAudioKey, L"DisableProtectedAudioDG");
+        } else {
+            DWORD d = static_cast<DWORD>(_wtoi(v));
+            RegSetValueExW(hAudioKey, L"DisableProtectedAudioDG", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&d), sizeof(d));
         }
+        RegCloseKey(hAudioKey);
     }
+    DeleteFileW(NOTBAS_SYSBACKUP_INI);
+}
+
+int RunUninstallCli(const std::wstring& guid, std::wstring& outMsg) {
+    if (guid.empty()) {
+        outMsg = L"Geçersiz mikrofon kimliği.";
+        return 1;
+    }
+    UnlinkGuid(guid);
+    if (!IsNotBasLinkedAnywhere()) UnregisterEngineDll();
     CleanupOldNotModIfUnused();
 
     std::wstring svcErr;
     RestartAudioEngineCleanly(svcErr);
     outMsg = L"notbas bağlantısı bu mikrofondan kaldırıldı ve orijinal ses ayarları geri yüklendi.";
+    if (!svcErr.empty()) outMsg += L"\n" + svcErr;
+    return 0;
+}
+
+// Full removal used by the uninstaller: every endpoint (also unplugged ones), one audio restart,
+// COM/APO registration removed and the protected-audiodg policy restored.
+int RunUninstallAllCli(std::wstring& outMsg) {
+    int unlinked = 0;
+    for (const auto& g : EnumerateAllCaptureGuids()) {
+        if (IsClsidLinkedOnGuid(g, NOTBAS_APO_CLSID_STR) || IsClsidLinkedOnGuid(g, OLD_NOTMOD_CLSID_STR) ||
+            GetFileAttributesW(GetBackupFilePath(g).c_str()) != INVALID_FILE_ATTRIBUTES) {
+            UnlinkGuid(g);
+            ++unlinked;
+        }
+    }
+    UnregisterEngineDll();
+    CleanupOldNotModIfUnused();
+    RestoreSystemAudioSettings();
+
+    std::wstring svcErr;
+    RestartAudioEngineCleanly(svcErr);
+    outMsg = L"notbas " + std::to_wstring(unlinked) + L" mikrofondan kaldırıldı; Windows ses ayarları orijinal haline getirildi.";
     if (!svcErr.empty()) outMsg += L"\n" + svcErr;
     return 0;
 }
@@ -890,9 +1053,13 @@ enum WidgetAction {
     ACT_TOGGLE_LIMITER,
     ACT_TOGGLE_GATE,
     ACT_TOGGLE_DELAY,
-    ACT_TOGGLE_EQ
+    ACT_TOGGLE_EQ,
+    ACT_TOGGLE_PITCH,
+    ACT_TOGGLE_ROBOT,
+    ACT_OPEN_UPDATE
 };
 
+// Order must match the push order in LayoutWidgets() (m_sliders is indexed by SliderId).
 enum SliderId {
     SLD_NONE = -1,
     SLD_GAIN = 0,
@@ -902,8 +1069,16 @@ enum SliderId {
     SLD_LIMITER,
     SLD_GATE,
     SLD_DELAY_TIME,
-    SLD_DELAY_FB
+    SLD_DELAY_FB,
+    SLD_PITCH,
+    SLD_ROBOT
 };
+
+// Logical (96-DPI) layout of the main window; everything is scaled by the monitor DPI at paint time.
+static constexpr int LOGICAL_W = 920;
+static constexpr int LOGICAL_H = 716;
+static const RECT HELP_MODAL_RC { 140, 86, 780, 636 };
+static const RECT HELP_CLOSE_RC { 636, 584, 760, 620 };
 
 struct UiButton {
     RECT rc{};
@@ -930,7 +1105,131 @@ struct UiSlider {
     float maxVal = 1.0f;
     float value = 0.0f;
     Gdiplus::Color accent{ 255, 99, 102, 241 };
+    float defVal = 0.0f;   // double-click / right-click resets to this
+    float step = 0.0f;     // > 0 snaps (e.g. whole semitones)
 };
+
+// ── Background workers (elevated connect/disconnect, update check) ───────────
+
+struct ElevatedJobResult {
+    bool install = true;
+    std::wstring guid;
+    std::wstring nonce;
+    bool finished = false;
+    DWORD exitCode = 1;
+    bool haveCliResult = false;
+    int cliRc = 1;
+    std::wstring cliMessage;
+    bool normalOk = false, rawOk = false;
+    HRESULT lastHr = S_OK;
+    LONGLONG hbBefore = 0, hbAfter = 0;
+    LONG instAfter = 0;
+    LONG engineVersion = 0;
+};
+
+struct ElevatedJobCtx {
+    HWND hwnd = nullptr;
+    HANDLE hProcess = nullptr;
+    ElevatedJobResult* res = nullptr;
+};
+
+DWORD WINAPI ElevatedJobThread(LPVOID param) {
+    auto* ctx = static_cast<ElevatedJobCtx*>(param);
+    ElevatedJobResult* res = ctx->res;
+    if (ctx->hProcess) {
+        res->finished = (WaitForSingleObject(ctx->hProcess, 120000) == WAIT_OBJECT_0);
+        GetExitCodeProcess(ctx->hProcess, &res->exitCode);
+        CloseHandle(ctx->hProcess);
+    }
+    res->haveCliResult = ReadResultFile(res->nonce, res->cliRc, res->cliMessage);
+
+    if (res->install && res->finished && res->exitCode == 0) {
+        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        Sleep(350);
+        NotBasSharedState snap{};
+        if (ReadStateSnapshot(snap)) res->hbBefore = snap.apo_heartbeat;
+        ProbeEngineOnGuid(res->guid, res->normalOk, res->rawOk, res->lastHr);
+        if (ReadStateSnapshot(snap)) {
+            res->hbAfter = snap.apo_heartbeat;
+            res->instAfter = snap.apo_instances;
+            res->engineVersion = snap.engine_version;
+        }
+        CoUninitialize();
+    }
+    if (!PostMessageW(ctx->hwnd, WM_NOTBAS_JOBDONE, 0, reinterpret_cast<LPARAM>(res))) delete res;
+    delete ctx;
+    return 0;
+}
+
+bool ParseVersionTag(const std::wstring& tag, int& ma, int& mi, int& pa) {
+    std::wstring t = tag;
+    if (!t.empty() && (t[0] == L'v' || t[0] == L'V')) t.erase(0, 1);
+    ma = mi = pa = 0;
+    return swscanf_s(t.c_str(), L"%d.%d.%d", &ma, &mi, &pa) >= 2;
+}
+
+bool IsNewerThanThisBuild(const std::wstring& tag) {
+    int ma, mi, pa;
+    if (!ParseVersionTag(tag, ma, mi, pa)) return false;
+    if (ma != NOTBAS_VER_MAJOR) return ma > NOTBAS_VER_MAJOR;
+    if (mi != NOTBAS_VER_MINOR) return mi > NOTBAS_VER_MINOR;
+    return pa > NOTBAS_VER_PATCH;
+}
+
+// Asks the GitHub releases API for the latest notbas tag (anonymous, 4 s timeouts, no personal data sent).
+bool FetchLatestReleaseTag(std::wstring& outTag) {
+    bool ok = false;
+    HINTERNET hSession = WinHttpOpen(L"notbas-update-check/" NOTBAS_VERSION_WSTR, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                     WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!hSession) return false;
+    WinHttpSetTimeouts(hSession, 4000, 4000, 4000, 4000);
+    HINTERNET hConnect = WinHttpConnect(hSession, L"api.github.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
+    HINTERNET hRequest = hConnect ? WinHttpOpenRequest(hConnect, L"GET", L"/repos/notemov/notbas/releases/latest", nullptr,
+                                                       WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE) : nullptr;
+    if (hRequest &&
+        WinHttpAddRequestHeaders(hRequest, L"Accept: application/vnd.github+json", static_cast<DWORD>(-1), WINHTTP_ADDREQ_FLAG_ADD) &&
+        WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+        WinHttpReceiveResponse(hRequest, nullptr)) {
+        DWORD status = 0, sz = sizeof(status);
+        WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status, &sz, WINHTTP_NO_HEADER_INDEX);
+        if (status == 200) {
+            std::string body;
+            for (;;) {
+                DWORD avail = 0;
+                if (!WinHttpQueryDataAvailable(hRequest, &avail) || avail == 0) break;
+                std::string chunk(avail, '\0');
+                DWORD rd = 0;
+                if (!WinHttpReadData(hRequest, &chunk[0], avail, &rd) || rd == 0) break;
+                body.append(chunk.data(), rd);
+                if (body.size() > 512 * 1024) break;
+            }
+            size_t k = body.find("\"tag_name\"");
+            if (k != std::string::npos) {
+                size_t q1 = body.find('"', body.find(':', k) + 1);
+                size_t q2 = (q1 == std::string::npos) ? std::string::npos : body.find('"', q1 + 1);
+                if (q2 != std::string::npos && q2 - q1 < 40) {
+                    std::string tag = body.substr(q1 + 1, q2 - q1 - 1);
+                    outTag.assign(tag.begin(), tag.end());
+                    ok = !outTag.empty();
+                }
+            }
+        }
+    }
+    if (hRequest) WinHttpCloseHandle(hRequest);
+    if (hConnect) WinHttpCloseHandle(hConnect);
+    WinHttpCloseHandle(hSession);
+    return ok;
+}
+
+DWORD WINAPI UpdateCheckThread(LPVOID param) {
+    HWND hwnd = static_cast<HWND>(param);
+    std::wstring tag;
+    if (FetchLatestReleaseTag(tag) && IsNewerThanThisBuild(tag)) {
+        auto* s = new std::wstring(tag);
+        if (!PostMessageW(hwnd, WM_NOTBAS_UPDATE, 0, reinterpret_cast<LPARAM>(s))) delete s;
+    }
+    return 0;
+}
 
 void AddRoundedRect(Gdiplus::GraphicsPath& path, float x, float y, float w, float h, float r) {
     float d = r * 2.0f;
@@ -994,6 +1293,7 @@ public:
         OpenSharedState();
 
         WNDCLASSEXW wc{ sizeof(wc) };
+        wc.style         = CS_DBLCLKS;
         wc.lpfnWndProc   = StaticWndProc;
         wc.hInstance     = hInst;
         wc.lpszClassName = WND_CLASS_NAME;
@@ -1003,25 +1303,23 @@ public:
         wc.hIconSm       = m_hSmallIcon ? m_hSmallIcon : wc.hIcon;
         RegisterClassExW(&wc);
 
-        RECT wr{ 0, 0, WND_W, WND_H };
-        DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
-        AdjustWindowRect(&wr, style, FALSE);
-        int winW = wr.right - wr.left;
-        int winH = wr.bottom - wr.top;
-        int sx = (GetSystemMetrics(SM_CXSCREEN) - winW) / 2;
-        int sy = (GetSystemMetrics(SM_CYSCREEN) - winH) / 2;
-
         m_hwnd = CreateWindowExW(
-            0, wc.lpszClassName, L"notbas v2", style,
-            sx, sy, winW, winH, nullptr, nullptr, hInst, this
+            0, wc.lpszClassName, APP_TITLE, WND_STYLE,
+            CW_USEDEFAULT, CW_USEDEFAULT, WND_W, WND_H, nullptr, nullptr, hInst, this
         );
         if (!m_hwnd) return false;
 
         BOOL dark = TRUE;
         DwmSetWindowAttribute(m_hwnd, 20, &dark, sizeof(dark));
+        FitWindowToDpi(nullptr);
 
         ShowWindow(m_hwnd, startMinimized ? SW_HIDE : SW_SHOW);
         if (!startMinimized) UpdateWindow(m_hwnd);
+
+        if (m_checkUpdates) {
+            HANDLE hThread = CreateThread(nullptr, 0, UpdateCheckThread, m_hwnd, 0, nullptr);
+            if (hThread) CloseHandle(hThread);
+        }
         return true;
     }
 
@@ -1063,8 +1361,74 @@ public:
     }
 
 private:
-    static constexpr int WND_W = 920;
-    static constexpr int WND_H = 716;
+    static constexpr int WND_W = LOGICAL_W;
+    static constexpr int WND_H = LOGICAL_H;
+    static constexpr DWORD WND_STYLE = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+
+    int Px(float v) const { return static_cast<int>(lroundf(v * m_scale)); }
+
+    // Scales the whole UI to the monitor DPI, shrinking if needed so the window always fits the work area.
+    void FitWindowToDpi(const RECT* suggested) {
+        UINT dpi = GetDpiForWindow(m_hwnd);
+        if (dpi == 0) dpi = 96;
+        HMONITOR mon = suggested ? MonitorFromRect(suggested, MONITOR_DEFAULTTONEAREST) : MonitorFromWindow(m_hwnd, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{ sizeof(mi) };
+        GetMonitorInfoW(mon, &mi);
+        RECT frame{ 0, 0, 0, 0 };
+        AdjustWindowRectExForDpi(&frame, WND_STYLE, FALSE, 0, dpi);
+        const int ncW = frame.right - frame.left;
+        const int ncH = frame.bottom - frame.top;
+        const int workW = mi.rcWork.right - mi.rcWork.left;
+        const int workH = mi.rcWork.bottom - mi.rcWork.top;
+
+        float s = dpi / 96.0f;
+        const float fitH = static_cast<float>(workH - ncH - 8) / WND_H;
+        const float fitW = static_cast<float>(workW - ncW - 8) / WND_W;
+        if (fitH < s) s = fitH;
+        if (fitW < s) s = fitW;
+        if (s < 0.6f) s = 0.6f;
+        m_scale = s;
+
+        const int w = Px(static_cast<float>(WND_W)) + ncW;
+        const int h = Px(static_cast<float>(WND_H)) + ncH;
+        int x, y;
+        if (suggested) {
+            x = suggested->left;
+            y = suggested->top;
+        } else {
+            x = mi.rcWork.left + (workW - w) / 2;
+            y = mi.rcWork.top + (workH - h) / 2;
+        }
+        if (x + w > mi.rcWork.right) x = mi.rcWork.right - w;
+        if (y + h > mi.rcWork.bottom) y = mi.rcWork.bottom - h;
+        if (x < mi.rcWork.left) x = mi.rcWork.left;
+        if (y < mi.rcWork.top) y = mi.rcWork.top;
+        SetWindowPos(m_hwnd, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        ApplyScaleToNativeControls();
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+    }
+
+    void ApplyScaleToNativeControls() {
+        if (!m_cmbMics) return;
+        HFONT newFont = CreateFontW(Px(15), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+        auto place = [&](HWND h, int x, int y, int w, int hgt) {
+            SetWindowPos(h, nullptr, Px(static_cast<float>(x)), Px(static_cast<float>(y)), Px(static_cast<float>(w)), Px(static_cast<float>(hgt)), SWP_NOZORDER | SWP_NOACTIVATE);
+            SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(newFont), TRUE);
+        };
+        place(m_cmbMics, 122, 95, 430, 220);
+        place(m_cmbProfiles, 156, 275, 290, 260);
+        place(m_edtProfileName, 462, 278, 198, 26);
+        for (HWND cb : { m_cmbMics, m_cmbProfiles }) {
+            SendMessageW(cb, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), Px(26));
+            SendMessageW(cb, CB_SETITEMHEIGHT, 0, Px(26));
+        }
+        if (m_hFontCtrl) DeleteObject(m_hFontCtrl);
+        m_hFontCtrl = newFont;
+    }
+
+    POINT ToLogical(int x, int y) const {
+        return { static_cast<LONG>(x / m_scale), static_cast<LONG>(y / m_scale) };
+    }
 
     static LRESULT CALLBACK StaticWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         NotBasModernApp* self = nullptr;
@@ -1102,6 +1466,49 @@ private:
             InvalidateRect(m_hwnd, nullptr, FALSE);
             return 0;
 
+        case WM_DPICHANGED:
+            FitWindowToDpi(reinterpret_cast<const RECT*>(lp));
+            return 0;
+
+        case WM_NOTBAS_JOBDONE:
+            OnElevatedJobDone(reinterpret_cast<ElevatedJobResult*>(lp));
+            return 0;
+
+        case WM_NOTBAS_UPDATE: {
+            auto* tag = reinterpret_cast<std::wstring*>(lp);
+            if (tag) {
+                m_updateTag = *tag;
+                delete tag;
+                for (auto& b : m_buttons) {
+                    if (b.action == ACT_OPEN_UPDATE) {
+                        b.visible = true;
+                        b.text = L"⬆ " + m_updateTag + L" mevcut";
+                    }
+                }
+                InvalidateRect(m_hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+
+        case WM_MOUSEWHEEL: {
+            POINT sp{ static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp)) };
+            ScreenToClient(m_hwnd, &sp);
+            OnMouseWheel(ToLogical(sp.x, sp.y), GET_WHEEL_DELTA_WPARAM(wp));
+            return 0;
+        }
+
+        case WM_LBUTTONDBLCLK: {
+            POINT pt = ToLogical(static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp)));
+            if (!ResetSliderAt(pt)) OnMouseDown(pt.x, pt.y);
+            return 0;
+        }
+
+        case WM_RBUTTONUP: {
+            POINT pt = ToLogical(static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp)));
+            ResetSliderAt(pt);
+            return 0;
+        }
+
         case WM_NOTBAS_TRAY:
             if (LOWORD(lp) == WM_LBUTTONDBLCLK || LOWORD(lp) == WM_LBUTTONUP) {
                 SendMessageW(m_hwnd, WM_NOTBAS_SHOW, 0, 0);
@@ -1125,13 +1532,17 @@ private:
             OnPaint();
             return 0;
 
-        case WM_MOUSEMOVE:
-            OnMouseMove(static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp)));
+        case WM_MOUSEMOVE: {
+            POINT pt = ToLogical(static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp)));
+            OnMouseMove(pt.x, pt.y);
             return 0;
+        }
 
-        case WM_LBUTTONDOWN:
-            OnMouseDown(static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp)));
+        case WM_LBUTTONDOWN: {
+            POINT pt = ToLogical(static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp)));
+            OnMouseDown(pt.x, pt.y);
             return 0;
+        }
 
         case WM_LBUTTONUP:
             if (m_draggingSlider != SLD_NONE) {
@@ -1151,7 +1562,7 @@ private:
         case WM_MEASUREITEM: {
             auto* mis = reinterpret_cast<LPMEASUREITEMSTRUCT>(lp);
             if (mis->CtlID == IDC_MIC_COMBO || mis->CtlID == IDC_PROFILE_COMBO) {
-                mis->itemHeight = 26;
+                mis->itemHeight = Px(26);
                 return TRUE;
             }
             break;
@@ -1216,6 +1627,9 @@ private:
             return 0;
 
         case WM_CLOSE:
+            if (m_busy && !m_forceExit) {
+                return 0;   // an elevated connect/disconnect is still running
+            }
             if (!m_forceExit && m_isOn) {
                 ShowWindow(m_hwnd, SW_HIDE);
                 if (!m_shownTrayHint) {
@@ -1247,10 +1661,10 @@ private:
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.uCallbackMessage = WM_NOTBAS_TRAY;
         nid.hIcon = m_hTrayIcon ? m_hTrayIcon : LoadIconW(nullptr, IDI_APPLICATION);
-        StringCchCopyW(nid.szTip, 128, m_isOn ? L"notbas v2 — Efektler Aktif" : L"notbas v2 — Hazır");
+        StringCchCopyW(nid.szTip, 128, m_isOn ? L"notbas v3 — Efektler Aktif" : L"notbas v3 — Hazır");
         if (Shell_NotifyIconW(NIM_ADD, &nid)) {
             m_trayAdded = true;
-            if (showBalloon) ShowTrayBalloon(L"notbas v2", L"Arka planda çalışıyor.");
+            if (showBalloon) ShowTrayBalloon(APP_TITLE, L"Arka planda çalışıyor.");
         }
     }
 
@@ -1260,7 +1674,7 @@ private:
         nid.hWnd = m_hwnd;
         nid.uID = NOTBAS_TRAY_UID;
         nid.uFlags = NIF_TIP;
-        StringCchCopyW(nid.szTip, 128, m_isOn ? L"notbas v2 — Efektler Aktif" : L"notbas v2 — Kapalı");
+        StringCchCopyW(nid.szTip, 128, m_isOn ? L"notbas v3 — Efektler Aktif" : L"notbas v3 — Kapalı");
         Shell_NotifyIconW(NIM_MODIFY, &nid);
     }
 
@@ -1335,8 +1749,8 @@ private:
         m_buttons.push_back({ { 670, 275, 780, 307 }, ACT_SAVE_PROFILE, L"+ Kaydet", { 255, 37, 99, 235 }, { 255, 59, 130, 246 }, { 255, 255, 255, 255 }, 9.0f, true });
         m_buttons.push_back({ { 790, 275, 888, 307 }, ACT_DEL_PROFILE, L"Sil", { 255, 36, 48, 74 }, { 255, 127, 29, 29 }, { 255, 226, 232, 240 }, 9.0f, true });
 
-        m_buttons.push_back({ { 20, 644, 900, 696 }, ACT_HOW_TO, L"", { 255, 22, 31, 52 }, { 255, 30, 42, 70 }, { 255, 226, 232, 240 }, 12.0f, true });
-        m_buttons.push_back({ { 616, 526, 740, 564 }, ACT_CLOSE_HELP, L"Anladım", { 255, 79, 70, 229 }, { 255, 99, 102, 241 }, { 255, 255, 255, 255 }, 10.0f, false });
+        m_buttons.push_back({ HELP_CLOSE_RC, ACT_CLOSE_HELP, L"Anladım", { 255, 79, 70, 229 }, { 255, 99, 102, 241 }, { 255, 255, 255, 255 }, 10.0f, false });
+        m_buttons.push_back({ { 192, 21, 352, 41 }, ACT_OPEN_UPDATE, L"", { 255, 6, 78, 59 }, { 255, 4, 120, 87 }, { 255, 110, 231, 183 }, 6.0f, !m_updateTag.empty() });
 
         const int c1X = 20, c2X = 468, cardW = 432, rowH = 74;
         int y0 = 332;
@@ -1344,8 +1758,17 @@ private:
         m_sliders.clear();
         m_toggles.clear();
 
-        auto addSlider = [&](SliderId id, int x, int y, int w, float mn, float mx, float val, Gdiplus::Color col) {
-            m_sliders.push_back({ { x, y, x + w, y + 24 }, id, mn, mx, val, col });
+        auto addSlider = [&](SliderId id, int x, int y, int w, float mn, float mx, float val, Gdiplus::Color col, float step = 0.0f) {
+            UiSlider s;
+            s.rc = { x, y, x + w, y + 24 };
+            s.id = id;
+            s.minVal = mn;
+            s.maxVal = mx;
+            s.value = val;
+            s.accent = col;
+            s.defVal = val;
+            s.step = step;
+            m_sliders.push_back(s);
         };
         auto addToggle = [&](WidgetAction act, int x, int y, bool* ptr, Gdiplus::Color col) {
             m_toggles.push_back({ { x, y, x + 42, y + 22 }, act, ptr, col });
@@ -1370,6 +1793,12 @@ private:
         addSlider(SLD_DELAY_TIME, c1X + 18, y3 + 36, 188, 0.05f, 1.0f, 0.30f, { 255, 99, 102, 241 });
         addSlider(SLD_DELAY_FB,   c1X + 226, y3 + 36, 188, 0.00f, 0.90f, 0.50f, { 255, 129, 140, 248 });
         addToggle(ACT_TOGGLE_EQ, c2X + 16, y3 + 22, &m_eqOn, { 255, 245, 158, 11 });
+
+        int y4 = y0 + rowH * 4;
+        addToggle(ACT_TOGGLE_PITCH, c1X + 16, y4 + 11, &m_pitchOn, { 255, 236, 72, 153 });
+        addSlider(SLD_PITCH, c1X + 18, y4 + 36, cardW - 36, NOTBAS_PITCH_MIN, NOTBAS_PITCH_MAX, 0.0f, { 255, 244, 114, 182 }, 1.0f);
+        addToggle(ACT_TOGGLE_ROBOT, c2X + 16, y4 + 11, &m_robotOn, { 255, 6, 182, 212 });
+        addSlider(SLD_ROBOT, c2X + 18, y4 + 36, cardW - 36, NOTBAS_ROBOT_MIN, NOTBAS_ROBOT_MAX, 50.0f, { 255, 34, 211, 238 }, 1.0f);
     }
 
     void OnDrawComboItem(LPDRAWITEMSTRUCT dis) {
@@ -1399,17 +1828,24 @@ private:
         PAINTSTRUCT ps{};
         HDC hdc = BeginPaint(m_hwnd, &ps);
 
+        RECT client{};
+        GetClientRect(m_hwnd, &client);
+        const int cw = (client.right > 0) ? client.right : 1;
+        const int chh = (client.bottom > 0) ? client.bottom : 1;
+
         HDC memDC = CreateCompatibleDC(hdc);
-        HBITMAP hBmp = CreateCompatibleBitmap(hdc, WND_W, WND_H);
+        HBITMAP hBmp = CreateCompatibleBitmap(hdc, cw, chh);
         HGDIOBJ oldBmp = SelectObject(memDC, hBmp);
 
         {
             Gdiplus::Graphics g(memDC);
             g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
             g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
+            g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+            g.ScaleTransform(m_scale, m_scale);   // draw in 96-DPI logical units
 
             Gdiplus::SolidBrush bgBr(Gdiplus::Color(255, 11, 16, 29));
-            g.FillRectangle(&bgBr, 0, 0, WND_W, WND_H);
+            g.FillRectangle(&bgBr, 0.0f, 0.0f, cw / m_scale + 2.0f, chh / m_scale + 2.0f);
 
             Gdiplus::FontFamily ff(L"Segoe UI");
             Gdiplus::Font fLogo(&ff, 21, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
@@ -1443,7 +1879,7 @@ private:
             g.DrawString(L"notbas", -1, &fLogo, Gdiplus::PointF(74, 16), &whiteBr);
             FillRoundRect(g, 152, 21, 30, 20, 6, { 255, 37, 48, 79 });
             Gdiplus::SolidBrush accentText({ 255, 129, 140, 248 });
-            g.DrawString(L"v2", -1, &fBadge, Gdiplus::RectF(152, 21, 30, 20), &sfCenter, &accentText);
+            g.DrawString(L"v3", -1, &fBadge, Gdiplus::RectF(152, 21, 30, 20), &sfCenter, &accentText);
             g.DrawString(L"Sanal Mikrofonsuz  •  Gerçek Zamanlı Ses & Bas Stüdyosu", -1, &fSub, Gdiplus::PointF(75, 43), &subBr);
 
             DrawHeaderStatusPill(g, fBadge, sfCenter);
@@ -1456,15 +1892,28 @@ private:
 
             // 3. Hero Power + VU Card
             FillRoundRect(g, 20, 152, 880, 104, 14, cardBg, &cardBorder, 1.0f);
+            const bool engineLive = IsEngineLive(1500);
+            const LONG engineVer = (m_pShared && m_pShared->magic == NOTBAS_STATE_MAGIC) ? m_pShared->engine_version : 0;
             if (m_bypassSuspected) {
                 Gdiplus::SolidBrush warnBr({ 255, 251, 191, 36 });
                 g.DrawString(L"⚠ Harici uygulama (Discord vb.) ses motorunu atlıyor: Özel Mod → 'Sistem Ses Girişi İşlemeyi Atla' = Kapalı & Ses Alt Sistemi = Standard yapın.",
                     -1, &fSmall, Gdiplus::PointF(34, 218), &warnBr);
+            } else if (engineLive && engineVer < NOTBAS_ENGINE_VERSION) {
+                Gdiplus::SolidBrush warnBr({ 255, 251, 191, 36 });
+                g.DrawString(L"⚠ Mikrofondaki ses motoru eski sürüm: Ses Değiştirici ve Robot için 'Mikrofona Bağlı' butonuna basıp motoru güncelleyin.",
+                    -1, &fSmall, Gdiplus::PointF(34, 218), &warnBr);
             } else {
-                wchar_t vuText[96];
-                StringCchPrintfW(vuText, 96, L"Canlı Mikrofon Seviyesi   •   Giriş: %d%%   |   Çıkış: %d%%",
-                    static_cast<int>(fminf(m_currentPeak * 100.0f, 100.0f)),
-                    static_cast<int>(fminf(m_lastOutPeak * 100.0f, 100.0f)));
+                wchar_t vuText[160];
+                if (engineLive && engineVer >= NOTBAS_ENGINE_VERSION) {
+                    StringCchPrintfW(vuText, 160, L"Canlı Mikrofon Seviyesi   •   Giriş: %d%%   |   Çıkış: %d%%   |   Motor v%ld.%ld  •  DSP yükü %%%.1f",
+                        static_cast<int>(fminf(m_currentPeak * 100.0f, 100.0f)),
+                        static_cast<int>(fminf(m_lastOutPeak * 100.0f, 100.0f)),
+                        engineVer / 10000, (engineVer / 100) % 100, m_pShared->dsp_load);
+                } else {
+                    StringCchPrintfW(vuText, 160, L"Canlı Mikrofon Seviyesi   •   Giriş: %d%%   |   Çıkış: %d%%",
+                        static_cast<int>(fminf(m_currentPeak * 100.0f, 100.0f)),
+                        static_cast<int>(fminf(m_lastOutPeak * 100.0f, 100.0f)));
+                }
                 g.DrawString(vuText, -1, &fSmall, Gdiplus::PointF(34, 218), &subBr);
             }
             FillRoundRect(g, 34, 239, 852, 8, 4, { 255, 11, 16, 29 });
@@ -1481,7 +1930,7 @@ private:
             FillRoundRect(g, 20, 266, 880, 52, 12, cardBg, &cardBorder, 1.0f);
             g.DrawString(L"Hazır Modlar", -1, &fCardTitle, Gdiplus::PointF(36, 282), &whiteBr);
 
-            // 5. 2x4 Effect Cards
+            // 5. 2x5 Effect Cards
             DrawEffectCards(g, fCardTitle, fVal, fSmall);
 
             // 6. All Interactive Buttons, Toggles & Sliders
@@ -1489,16 +1938,18 @@ private:
             DrawAllToggles(g);
             DrawAllSliders(g);
 
-            // 7. Compact "Nasıl Çalışır?" Footer Strip
-            DrawFooterHowTo(g, fBadge, fSmall);
-
-            // 8. Optional How-It-Works Modal Overlay
+            // 7. Optional How-It-Works Modal Overlay
             if (m_showHelp) {
                 DrawHelpOverlay(g, fLogo, fCardTitle, fSub, fBtn);
             }
+
+            // 8. Busy overlay while the elevated helper reconfigures Windows audio
+            if (m_busy) {
+                DrawBusyOverlay(g, fCardTitle, fSub);
+            }
         }
 
-        BitBlt(hdc, 0, 0, WND_W, WND_H, memDC, 0, 0, SRCCOPY);
+        BitBlt(hdc, 0, 0, cw, chh, memDC, 0, 0, SRCCOPY);
         SelectObject(memDC, oldBmp);
         DeleteObject(hBmp);
         DeleteDC(memDC);
@@ -1554,7 +2005,11 @@ private:
             Gdiplus::Color dot;
         };
 
-        wchar_t bGain[32], bBass[32], bDist[32], bClip[32], bLim[32], bGate[32], bDel[48];
+        wchar_t bGain[32], bBass[32], bDist[32], bClip[32], bLim[32], bGate[32], bDel[48], bPitch[48], bRobot[32];
+        const int semi = static_cast<int>(lroundf(m_sliders[SLD_PITCH].value));
+        if (semi == 0) StringCchCopyW(bPitch, 48, L"0 (doğal ses)");
+        else StringCchPrintfW(bPitch, 48, L"%+d yarım ton  •  %s", semi, semi < 0 ? L"kalın" : L"ince");
+        StringCchPrintfW(bRobot, 32, L"%.0f Hz", m_sliders[SLD_ROBOT].value);
         StringCchPrintfW(bGain, 32, L"%.1fx", m_sliders[SLD_GAIN].value);
         StringCchPrintfW(bBass, 32, L"+%.1f dB", m_sliders[SLD_BASS].value);
         StringCchPrintfW(bDist, 32, L"%.1fx", m_sliders[SLD_DIST].value);
@@ -1563,7 +2018,7 @@ private:
         StringCchPrintfW(bGate, 32, L"%.3f", m_sliders[SLD_GATE].value);
         StringCchPrintfW(bDel,  48, L"%.2fs  •  %%%d", m_sliders[SLD_DELAY_TIME].value, static_cast<int>(m_sliders[SLD_DELAY_FB].value * 100.0f));
 
-        CardMeta cards[8] = {
+        CardMeta cards[10] = {
             { c1X, y0,          false, L"Ses Seviyesi (Gain)",    bGain, { 255, 56, 189, 248 } },
             { c2X, y0,          true,  L"Derin Bas (Bass Boost)", bBass, { 255, 167, 139, 250 } },
             { c1X, y0 + rowH,   false, L"Bozukluk (Distortion)",  bDist, { 255, 245, 158, 11 } },
@@ -1571,13 +2026,15 @@ private:
             { c1X, y0 + rowH*2, true,  L"Limiter (Tavan)",        bLim,  { 255, 16, 185, 129 } },
             { c2X, y0 + rowH*2, true,  L"Noise Gate (Gürültü)",   bGate, { 255, 56, 189, 248 } },
             { c1X, y0 + rowH*3, true,  L"Delay (Yankı)",          bDel,  { 255, 129, 140, 248 } },
-            { c2X, y0 + rowH*3, true,  L"EQ Telsiz Efekti",       m_eqOn ? L"Aktif" : L"Kapalı", { 255, 245, 158, 11 } }
+            { c2X, y0 + rowH*3, true,  L"EQ Telsiz Efekti",       m_eqOn ? L"Aktif" : L"Kapalı", { 255, 245, 158, 11 } },
+            { c1X, y0 + rowH*4, true,  L"Ses Değiştirici",        bPitch, { 255, 244, 114, 182 } },
+            { c2X, y0 + rowH*4, true,  L"Robot Ses",              bRobot, { 255, 34, 211, 238 } }
         };
 
         Gdiplus::StringFormat sfRight;
         sfRight.SetAlignment(Gdiplus::StringAlignmentFar);
 
-        for (int i = 0; i < 8; ++i) {
+        for (int i = 0; i < 10; ++i) {
             const auto& c = cards[i];
             FillRoundRect(g, static_cast<float>(c.x), static_cast<float>(c.y), static_cast<float>(cardW), static_cast<float>(cardH), 12.0f, cardBg, &cardBorder, 1.0f);
 
@@ -1591,7 +2048,7 @@ private:
             g.DrawString(c.title, -1, &fTitle, Gdiplus::PointF(static_cast<float>(titleX), static_cast<float>(titleY)), &whiteBr);
 
             Gdiplus::SolidBrush valBr(c.dot);
-            g.DrawString(c.valStr.c_str(), -1, &fVal, Gdiplus::RectF(static_cast<float>(c.x + 220), static_cast<float>(titleY), static_cast<float>(cardW - 238), 22.0f), &sfRight, &valBr);
+            g.DrawString(c.valStr.c_str(), -1, &fVal, Gdiplus::RectF(static_cast<float>(c.x + 200), static_cast<float>(titleY), static_cast<float>(cardW - 218), 22.0f), &sfRight, &valBr);
 
             if (i == 7) {
                 g.DrawString(L"Telsiz / polis telsizi frekans kesimi uygular.", -1, &fSmall, Gdiplus::PointF(static_cast<float>(c.x + 68), static_cast<float>(c.y + 44)), &subBr);
@@ -1662,7 +2119,16 @@ private:
 
             FillRoundRect(g, x, cy - 3.0f, w, 6.0f, 3.0f, { 255, 11, 16, 29 });
             float fillW = w * t;
-            if (fillW > 2.0f) {
+            if (s.minVal < 0.0f && s.maxVal > 0.0f) {
+                // Bipolar slider (pitch): fill from the centre mark towards the knob.
+                const float zx = x + w * (-s.minVal / (s.maxVal - s.minVal));
+                const float kx0 = x + fillW;
+                const float left = (kx0 < zx) ? kx0 : zx;
+                const float width = fabsf(kx0 - zx);
+                Gdiplus::SolidBrush tick({ 255, 71, 85, 105 });
+                g.FillRectangle(&tick, zx - 1.0f, cy - 7.0f, 2.0f, 14.0f);
+                if (width > 2.0f) FillRoundRect(g, left, cy - 3.0f, width, 6.0f, 3.0f, s.accent);
+            } else if (fillW > 2.0f) {
                 FillRoundRect(g, x, cy - 3.0f, fillW, 6.0f, 3.0f, s.accent);
             }
 
@@ -1678,17 +2144,27 @@ private:
         }
     }
 
-    void DrawFooterHowTo(Gdiplus::Graphics& g, Gdiplus::Font& fBadge, Gdiplus::Font& fSmall) {
-        bool hov = (m_hoverAction == ACT_HOW_TO);
-        Gdiplus::Color bg = hov ? Gdiplus::Color(255, 28, 39, 64) : Gdiplus::Color(255, 18, 26, 45);
-        Gdiplus::Color br(255, 49, 64, 96);
-        FillRoundRect(g, 20, 644, 880, 52, 12, bg, &br, 1.0f);
+    void DrawBusyOverlay(Gdiplus::Graphics& g, Gdiplus::Font& fTitle, Gdiplus::Font& fBody) {
+        Gdiplus::SolidBrush dim({ 190, 5, 8, 16 });
+        g.FillRectangle(&dim, 0, 0, WND_W, WND_H);
+        Gdiplus::Color cardBg(255, 20, 28, 47);
+        Gdiplus::Color cardBr(255, 99, 102, 241);
+        FillRoundRect(g, 230, 292, 460, 112, 16, cardBg, &cardBr, 1.5f);
 
-        Gdiplus::SolidBrush badgeBr({ 255, 129, 140, 248 });
-        Gdiplus::SolidBrush txtBr({ 255, 203, 213, 225 });
-        g.DrawString(L"Nasıl Çalışır?", -1, &fBadge, Gdiplus::PointF(36, 652), &badgeBr);
-        g.DrawString(L"1) Mikrofon seçip 'Mikrofona Bağla' de   •   2) Discord'da normal mikrofonunu kullan (sanal mikrofon yok)   •   3) F6 aç/kapat (X = Tepsi)",
-            -1, &fSmall, Gdiplus::PointF(36, 671), &txtBr);
+        // Spinner
+        const float angle = static_cast<float>((GetTickCount64() - m_busyStart) % 1080) / 3.0f;
+        Gdiplus::Pen track(Gdiplus::Color(255, 38, 51, 77), 5.0f);
+        Gdiplus::Pen arc(Gdiplus::Color(255, 129, 140, 248), 5.0f);
+        arc.SetStartCap(Gdiplus::LineCapRound);
+        arc.SetEndCap(Gdiplus::LineCapRound);
+        g.DrawEllipse(&track, 258.0f, 326.0f, 44.0f, 44.0f);
+        g.DrawArc(&arc, 258.0f, 326.0f, 44.0f, 44.0f, angle, 100.0f);
+
+        Gdiplus::SolidBrush whiteBr({ 255, 248, 250, 252 });
+        Gdiplus::SolidBrush subBr({ 255, 148, 163, 184 });
+        g.DrawString(m_busyTitle.c_str(), -1, &fTitle, Gdiplus::PointF(322, 322), &whiteBr);
+        g.DrawString(L"Windows ses servisi yeniden başlatılıyor ve motor\ndoğrulanıyor. Bu birkaç saniye sürebilir.", -1, &fBody,
+            Gdiplus::PointF(322, 346), &subBr);
     }
 
     void DrawHelpOverlay(Gdiplus::Graphics& g, Gdiplus::Font& fTitle, Gdiplus::Font& fSubHead, Gdiplus::Font& fBody, Gdiplus::Font& fBtn) {
@@ -1697,36 +2173,47 @@ private:
 
         Gdiplus::Color cardBg(255, 20, 28, 47);
         Gdiplus::Color cardBr(255, 99, 102, 241);
-        FillRoundRect(g, 160, 130, 600, 450, 16, cardBg, &cardBr, 1.5f);
+        const RECT& m = HELP_MODAL_RC;
+        FillRoundRect(g, static_cast<float>(m.left), static_cast<float>(m.top), static_cast<float>(m.right - m.left), static_cast<float>(m.bottom - m.top), 16, cardBg, &cardBr, 1.5f);
 
         Gdiplus::SolidBrush whiteBr({ 255, 248, 250, 252 });
         Gdiplus::SolidBrush subBr({ 255, 203, 213, 225 });
         Gdiplus::SolidBrush accentBr({ 255, 129, 140, 248 });
 
-        g.DrawString(L"notbas v2 — Nasıl Çalışır?", -1, &fTitle, Gdiplus::PointF(192, 158), &whiteBr);
+        const float x = static_cast<float>(m.left + 32);
+        g.DrawString(L"notbas v3 — Nasıl Çalışır?", -1, &fTitle, Gdiplus::PointF(x, static_cast<float>(m.top + 24)), &whiteBr);
 
-        g.DrawString(L"1. Sanal Mikrofon Yok", -1, &fSubHead, Gdiplus::PointF(192, 206), &accentBr);
-        g.DrawString(L"notbas, ek bir sanal kablo veya sahte mikrofon oluşturmaz.\nDoğrudan Windows ses motoru üzerinden gerçek mikrofonunu işler.",
-            -1, &fBody, Gdiplus::PointF(192, 228), &subBr);
-
-        g.DrawString(L"2. Tek Seferlik Bağlama ve Arka Plan", -1, &fSubHead, Gdiplus::PointF(192, 280), &accentBr);
-        g.DrawString(L"Listeden mikrofonunu seçip 'Mikrofona Bağla' butonuna bas.\nEfektler açıkken pencereyi kapatsan bile sistem tepsisinde aktif kalır.",
-            -1, &fBody, Gdiplus::PointF(192, 302), &subBr);
-
-        g.DrawString(L"3. Discord Ayarı (Önemli)", -1, &fSubHead, Gdiplus::PointF(192, 354), &accentBr);
-        g.DrawString(L"Discord Giriş Aygıtı olarak normal mikrofonunu seç. Ses değişmiyorsa\nSes ve Görüntü > Özel Mod → 'Sistem Ses Girişi İşlemeyi Atla' = Kapalı\nve Krisp = Kapalı, Ses Alt Sistemi = Standard yap.",
-            -1, &fBody, Gdiplus::PointF(192, 376), &subBr);
-
-        g.DrawString(L"4. Windows Ses Kontrolü:", -1, &fSubHead, Gdiplus::PointF(192, 444), &accentBr);
-        g.DrawString(L"Windows Ayarlar > Sistem > Ses > Mikrofon kısmında\n'Ses geliştirmeleri' = Cihaz Varsayılan Efektleri açık olmalıdır.",
-            -1, &fBody, Gdiplus::PointF(192, 466), &subBr);
+        struct Item { const wchar_t* head; const wchar_t* body; float h; };
+        const Item items[] = {
+            { L"1. Sanal Mikrofon Yok",
+              L"notbas ek bir sanal kablo veya sahte mikrofon oluşturmaz;\nWindows ses motoru içinde gerçek mikrofonunu işler.", 70 },
+            { L"2. Tek Seferlik Bağlama ve Arka Plan",
+              L"Mikrofonunu seçip 'Mikrofona Bağla' de. Efektler açıkken pencereyi\nkapatsan bile sistem tepsisinde çalışmaya devam eder (F6 = aç/kapat).", 70 },
+            { L"3. Yeni: Ses Değiştirici ve Robot Ses",
+              L"Ses Değiştirici sesini ±12 yarım ton kalınlaştırır/inceltir, Robot metalik ses\nverir. Slider üzerinde fare tekerleği = ince ayar, çift tık = varsayılana dön.", 70 },
+            { L"4. Discord Ayarı (Önemli)",
+              L"Giriş aygıtı olarak normal mikrofonunu seç. Ses değişmiyorsa Ses ve Görüntü >\nÖzel Mod → 'Sistem Ses Girişi İşlemeyi Atla' = Kapalı, Krisp = Kapalı,\nSes Alt Sistemi = Standard yap.", 88 },
+            { L"5. Windows Ses Kontrolü",
+              L"Ayarlar > Sistem > Ses > Mikrofon bölümünde 'Ses geliştirmeleri'\n= Cihaz Varsayılan Efektleri olmalıdır.", 70 },
+        };
+        float y = static_cast<float>(m.top + 70);
+        for (const auto& it : items) {
+            g.DrawString(it.head, -1, &fSubHead, Gdiplus::PointF(x, y), &accentBr);
+            g.DrawString(it.body, -1, &fBody, Gdiplus::PointF(x, y + 21), &subBr);
+            y += it.h;
+        }
 
         Gdiplus::StringFormat sfCenter;
         sfCenter.SetAlignment(Gdiplus::StringAlignmentCenter);
         sfCenter.SetLineAlignment(Gdiplus::StringAlignmentCenter);
         bool hov = (m_hoverAction == ACT_CLOSE_HELP);
-        FillRoundRect(g, 616, 526, 124, 38, 10, hov ? Gdiplus::Color(255, 99, 102, 241) : Gdiplus::Color(255, 79, 70, 229));
-        g.DrawString(L"Anladım", -1, &fBtn, Gdiplus::RectF(616, 526, 124, 38), &sfCenter, &whiteBr);
+        const RECT& c = HELP_CLOSE_RC;
+        Gdiplus::RectF cr(static_cast<float>(c.left), static_cast<float>(c.top), static_cast<float>(c.right - c.left), static_cast<float>(c.bottom - c.top));
+        FillRoundRect(g, cr.X, cr.Y, cr.Width, cr.Height, 10, hov ? Gdiplus::Color(255, 99, 102, 241) : Gdiplus::Color(255, 79, 70, 229));
+        g.DrawString(L"Anladım", -1, &fBtn, cr, &sfCenter, &whiteBr);
+        Gdiplus::SolidBrush verBr({ 255, 100, 116, 139 });
+        g.DrawString(L"notbas " NOTBAS_VERSION_WSTR L"  •  MIT  •  github.com/notemov/notbas", -1, &fBody,
+            Gdiplus::PointF(x, static_cast<float>(c.top + 9)), &verBr);
     }
 
     void OnMouseMove(int x, int y) {
@@ -1742,9 +2229,10 @@ private:
         m_hoverAction = ACT_NONE;
         m_hoverSlider = SLD_NONE;
 
-        if (m_showHelp) {
-            RECT closeRc{ 616, 526, 740, 564 };
-            if (PtInRect(&closeRc, pt)) m_hoverAction = ACT_CLOSE_HELP;
+        if (m_busy) {
+            // no hover feedback while the busy overlay is shown
+        } else if (m_showHelp) {
+            if (PtInRect(&HELP_CLOSE_RC, pt)) m_hoverAction = ACT_CLOSE_HELP;
         } else {
             for (const auto& b : m_buttons) {
                 if (!b.visible || b.action == ACT_CLOSE_HELP) continue;
@@ -1767,13 +2255,44 @@ private:
         }
     }
 
+    void OnMouseWheel(POINT pt, int delta) {
+        if (m_busy || m_showHelp) return;
+        for (auto& s : m_sliders) {
+            RECT hit = s.rc;
+            InflateRect(&hit, 0, 10);
+            if (!PtInRect(&hit, pt)) continue;
+            const float inc = (s.step > 0.0f) ? s.step : (s.maxVal - s.minVal) / 100.0f;
+            float v = s.value + inc * (static_cast<float>(delta) / WHEEL_DELTA);
+            if (s.step > 0.0f) v = roundf(v / s.step) * s.step;
+            if (v < s.minVal) v = s.minVal;
+            if (v > s.maxVal) v = s.maxVal;
+            s.value = v;
+            SyncStateToShared();
+            SaveSettings();
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            return;
+        }
+    }
+
+    bool ResetSliderAt(POINT pt) {
+        if (m_busy || m_showHelp) return false;
+        for (auto& s : m_sliders) {
+            if (!PtInRect(&s.rc, pt)) continue;
+            s.value = s.defVal;
+            SyncStateToShared();
+            SaveSettings();
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            return true;
+        }
+        return false;
+    }
+
     void OnMouseDown(int x, int y) {
         POINT pt{ x, y };
+        if (m_busy) return;
 
         if (m_showHelp) {
-            RECT closeRc{ 616, 526, 740, 564 };
-            RECT modalRc{ 160, 130, 760, 580 };
-            if (PtInRect(&closeRc, pt) || !PtInRect(&modalRc, pt)) {
+            if (PtInRect(&HELP_CLOSE_RC, pt) || !PtInRect(&HELP_MODAL_RC, pt)) {
                 m_showHelp = false;
                 SetNativeControlsVisible(true);
                 InvalidateRect(m_hwnd, nullptr, FALSE);
@@ -1820,6 +2339,7 @@ private:
         if (t < 0.0f) t = 0.0f;
         if (t > 1.0f) t = 1.0f;
         s.value = s.minVal + t * (s.maxVal - s.minVal);
+        if (s.step > 0.0f) s.value = roundf(s.value / s.step) * s.step;
         SyncStateToShared();
         InvalidateRect(m_hwnd, nullptr, FALSE);
     }
@@ -1869,6 +2389,15 @@ private:
             m_delayOn = !m_delayOn; SyncStateToShared(); SaveSettings(); InvalidateRect(m_hwnd, nullptr, FALSE); break;
         case ACT_TOGGLE_EQ:
             m_eqOn = !m_eqOn; SyncStateToShared(); SaveSettings(); InvalidateRect(m_hwnd, nullptr, FALSE); break;
+        case ACT_TOGGLE_PITCH:
+            m_pitchOn = !m_pitchOn;
+            if (m_pitchOn && fabsf(m_sliders[SLD_PITCH].value) < 0.5f) m_sliders[SLD_PITCH].value = -4.0f;  // audible right away
+            SyncStateToShared(); SaveSettings(); InvalidateRect(m_hwnd, nullptr, FALSE); break;
+        case ACT_TOGGLE_ROBOT:
+            m_robotOn = !m_robotOn; SyncStateToShared(); SaveSettings(); InvalidateRect(m_hwnd, nullptr, FALSE); break;
+        case ACT_OPEN_UPDATE:
+            ShellExecuteW(m_hwnd, L"open", RELEASES_URL, nullptr, nullptr, SW_SHOWNORMAL);
+            break;
         default: break;
         }
     }
@@ -1905,16 +2434,20 @@ private:
         }
     }
 
+    // Starts the elevated helper (UAC) and waits for it on a worker thread so the window never freezes.
     void LaunchElevatedAction(const wchar_t* flag) {
+        if (m_busy) return;
         int sel = static_cast<int>(SendMessageW(m_cmbMics, CB_GETCURSEL, 0, 0));
         if (sel < 0 || sel >= static_cast<int>(m_mics.size())) {
-            MessageBoxW(m_hwnd, L"Lütfen listeden bir mikrofon seçin.", L"notbas v2", MB_ICONWARNING);
+            MessageBoxW(m_hwnd, L"Lütfen listeden bir mikrofon seçin.", APP_TITLE, MB_ICONWARNING);
             return;
         }
+        const bool install = (wcscmp(flag, L"--install-guid") == 0);
         std::wstring selGuid = m_mics[sel].guid;
+        std::wstring nonce = std::to_wstring(GetTickCount64()) + L"-" + std::to_wstring(GetCurrentProcessId());
         wchar_t selfPath[MAX_PATH]{};
         GetModuleFileNameW(nullptr, selfPath, MAX_PATH);
-        std::wstring args = std::wstring(flag) + L" \"" + selGuid + L"\"";
+        std::wstring args = std::wstring(flag) + L" \"" + selGuid + L"\" --quiet --nonce " + nonce;
 
         SHELLEXECUTEINFOW sei{ sizeof(sei) };
         sei.fMask = SEE_MASK_NOCLOSEPROCESS;
@@ -1926,41 +2459,57 @@ private:
 
         if (!ShellExecuteExW(&sei)) {
             if (GetLastError() == ERROR_CANCELLED) return;
-            MessageBoxW(m_hwnd, L"Yönetici izni başlatılamadı.", L"notbas v2", MB_ICONERROR);
+            MessageBoxW(m_hwnd, L"Yönetici izni başlatılamadı.", APP_TITLE, MB_ICONERROR);
             return;
         }
-        if (sei.hProcess) {
-            WaitForSingleObject(sei.hProcess, 35000);
-            CloseHandle(sei.hProcess);
+
+        auto* res = new ElevatedJobResult();
+        res->install = install;
+        res->guid = selGuid;
+        res->nonce = nonce;
+        auto* ctx = new ElevatedJobCtx();
+        ctx->hwnd = m_hwnd;
+        ctx->hProcess = sei.hProcess;
+        ctx->res = res;
+
+        m_busy = true;
+        m_busyStart = GetTickCount64();
+        m_busyTitle = install ? L"notbas mikrofona bağlanıyor..." : L"notbas mikrofondan kaldırılıyor...";
+        m_draggingSlider = SLD_NONE;
+        SetNativeControlsVisible(false);
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+
+        HANDLE hThread = CreateThread(nullptr, 0, ElevatedJobThread, ctx, 0, nullptr);
+        if (hThread) {
+            CloseHandle(hThread);
+        } else {
+            ElevatedJobThread(ctx);   // fallback: synchronous (posts WM_NOTBAS_JOBDONE itself)
         }
+    }
+
+    void OnElevatedJobDone(ElevatedJobResult* res) {
+        if (!res) return;
+        m_busy = false;
+        SetNativeControlsVisible(!m_showHelp);
         CloseSharedState();
         OpenSharedState();
-        m_savedMicGuid = selGuid;
+        m_savedMicGuid = res->guid;
         RefreshMicrophones();
-        if (wcscmp(flag, L"--install-guid") == 0) {
-            ProbeSelectedMicEngine();
-        } else {
+
+        if (!res->finished) {
+            MessageBoxW(m_hwnd, L"Yönetici işlemi beklenenden uzun sürdü. Birkaç saniye sonra 'Yenile' butonuna basın;\n"
+                                L"sorun sürerse bilgisayarı yeniden başlatın.", APP_TITLE, MB_ICONWARNING);
+        } else if (!res->install) {
             m_isOn = false;
             SyncStateToShared();
             UpdateTrayTooltip();
             SaveSettings();
-        }
-        InvalidateRect(m_hwnd, nullptr, FALSE);
-    }
-
-    void ProbeSelectedMicEngine() {
-        Sleep(350);
-        int sel = static_cast<int>(SendMessageW(m_cmbMics, CB_GETCURSEL, 0, 0));
-        if (sel < 0 || sel >= static_cast<int>(m_mics.size())) return;
-        LONGLONG hbBefore = m_pShared ? m_pShared->apo_heartbeat : 0;
-        bool normalOk = false, rawOk = false;
-        HRESULT lastHr = S_OK;
-
-        ProbeEngineOnGuid(m_mics[sel].guid, normalOk, rawOk, lastHr);
-
-        LONGLONG hbAfter = m_pShared ? m_pShared->apo_heartbeat : 0;
-        LONG instAfter = m_pShared ? m_pShared->apo_instances : 0;
-        if (hbAfter > hbBefore || normalOk || rawOk || instAfter > 0) {
+            std::wstring msg = res->haveCliResult ? res->cliMessage : L"notbas bu mikrofondan kaldırıldı.";
+            MessageBoxW(m_hwnd, msg.c_str(), APP_TITLE, (res->exitCode == 0) ? MB_ICONINFORMATION : MB_ICONERROR);
+        } else if (res->exitCode != 0) {
+            std::wstring msg = res->haveCliResult ? res->cliMessage : (L"Bağlama başarısız oldu (Kod: " + std::to_wstring(res->exitCode) + L").");
+            MessageBoxW(m_hwnd, msg.c_str(), APP_TITLE, MB_ICONERROR);
+        } else if (res->hbAfter > res->hbBefore || res->normalOk || res->rawOk || res->instAfter > 0) {
             int curProf = static_cast<int>(SendMessageW(m_cmbProfiles, CB_GETCURSEL, 0, 0));
             if (curProf <= 0 && m_profiles.size() > 1) {
                 SendMessageW(m_cmbProfiles, CB_SETCURSEL, 1, 0);
@@ -1972,17 +2521,20 @@ private:
             SaveSettings();
 
             std::wstring okMsg = L"Doğrulama Başarılı!\nnotbas ses motoru mikrofonda canlı olarak aktif edildi ve efektler açıldı.";
-            if (rawOk) {
+            if (res->rawOk) {
                 okMsg += L"\n(Tam Mod / RAW akış desteği de aktif — Discord doğrudan desteklenir.)";
             } else {
                 okMsg += L"\n\nDiscord ipucu: Efekt duyulmazsa Discord > Ses ve Görüntü > Özel Mod içinde 'Sistem Ses Girişi İşlemeyi Atla' ayarını kapatın ve Ses Alt Sistemi = Standard yapın.";
             }
-            MessageBoxW(m_hwnd, okMsg.c_str(), L"notbas v2", MB_ICONINFORMATION);
-        } else if (lastHr == AUDCLNT_E_DEVICE_IN_USE) {
+            if (res->haveCliResult && res->cliMessage.find(L"yeniden başlatın") != std::wstring::npos) {
+                okMsg += L"\n\nNot: İlk kurulumda Windows ses koruması güncellendi; efektler hemen gelmezse bilgisayarı 1 kez yeniden başlatın.";
+            }
+            MessageBoxW(m_hwnd, okMsg.c_str(), APP_TITLE, MB_ICONINFORMATION);
+        } else if (res->lastHr == AUDCLNT_E_DEVICE_IN_USE) {
             MessageBoxW(m_hwnd,
                 L"notbas ayarları yazıldı, ancak mikrofon şu anda başka bir uygulama tarafından özel olarak kullanılıyor.\n\n"
                 L"Discord, tarayıcı veya Windows Ses Ayarları penceresini kapatıp tekrar 'Mikrofona Bağla' butonuna basın.",
-                L"notbas v2", MB_ICONWARNING);
+                APP_TITLE, MB_ICONWARNING);
         } else {
             MessageBoxW(m_hwnd,
                 L"notbas ayarları yazıldı ancak Windows ses motoru henüz devreye almadı.\n\n"
@@ -1990,17 +2542,25 @@ private:
                 L"1) Mikrofonu kullanan uygulamaları (Discord vb.) kapatıp tekrar 'Mikrofona Bağla' deyin.\n"
                 L"2) Windows Ayarlar > Sistem > Ses > Mikrofon bölümünde 'Ses geliştirmeleri'nin 'Cihaz Varsayılan Efektleri' olduğundan emin olun.\n"
                 L"3) İlk kurulumda Windows koruması değişikliği için bilgisayarı 1 kez yeniden başlatın.",
-                L"notbas v2", MB_ICONWARNING);
+                APP_TITLE, MB_ICONWARNING);
         }
+        delete res;
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+    }
+
+    bool IsEngineLive(ULONGLONG withinMs) const {
+        return m_pShared && m_pShared->magic == NOTBAS_STATE_MAGIC && m_pShared->last_tick_ms > 0 &&
+               (GetTickCount64() - m_pShared->last_tick_ms) < withinMs;
     }
 
     void ToggleEffects() {
+        if (m_busy) return;
         int sel = static_cast<int>(SendMessageW(m_cmbMics, CB_GETCURSEL, 0, 0));
         bool linked = (sel >= 0 && sel < static_cast<int>(m_mics.size())) ? m_mics[sel].linked : false;
         if (!m_isOn && !linked) {
             int ans = MessageBoxW(m_hwnd,
                 L"notbas henüz seçili mikrofona bağlanmamış.\nŞimdi tek seferlik bağlama yapılsın mı?",
-                L"notbas v2", MB_YESNO | MB_ICONQUESTION);
+                APP_TITLE, MB_YESNO | MB_ICONQUESTION);
             if (ans == IDYES) {
                 LaunchElevatedAction(L"--install-guid");
                 return;
@@ -2009,7 +2569,8 @@ private:
         }
         m_isOn = !m_isOn;
         if (m_isOn && static_cast<int>(SendMessageW(m_cmbProfiles, CB_GETCURSEL, 0, 0)) == 0 &&
-            fabsf(m_sliders[SLD_GAIN].value - 1.0f) < 0.05f && !m_bassOn && !m_delayOn && !m_eqOn && m_sliders[SLD_DIST].value <= 1.05f) {
+            fabsf(m_sliders[SLD_GAIN].value - 1.0f) < 0.05f && !m_bassOn && !m_delayOn && !m_eqOn && !m_pitchOn && !m_robotOn &&
+            m_sliders[SLD_DIST].value <= 1.05f) {
             // If turning ON while completely dry on Passthrough, switch to Derin Bas so user immediately hears effect
             if (m_profiles.size() > 1) {
                 SendMessageW(m_cmbProfiles, CB_SETCURSEL, 1, 0);
@@ -2030,9 +2591,7 @@ private:
             return;
         }
 
-        bool liveNow = (m_pShared && m_pShared->magic == NOTBAS_STATE_MAGIC && m_pShared->last_tick_ms > 0 &&
-                        (GetTickCount64() - m_pShared->last_tick_ms) < 2000);
-        if (liveNow) {
+        if (IsEngineLive(2000)) {
             m_bypassSuspected = false;
             return;
         }
@@ -2100,7 +2659,7 @@ private:
             CheckExternalCaptureBypass();
             if (prevBypass != m_bypassSuspected) changed = true;
         }
-        if (changed || (m_statusTick % 20) == 0) {
+        if (changed || m_busy || (m_statusTick % 20) == 0) {
             InvalidateRect(m_hwnd, nullptr, FALSE);
         }
     }
@@ -2135,7 +2694,35 @@ private:
         target->delay_time = m_sliders[SLD_DELAY_TIME].value;
         target->delay_feedback = m_sliders[SLD_DELAY_FB].value;
         target->eq_enabled = m_eqOn ? 1 : 0;
+        target->pitch_enabled = m_pitchOn ? 1 : 0;
+        target->pitch_semitones = m_sliders[SLD_PITCH].value;
+        target->robot_enabled = m_robotOn ? 1 : 0;
+        target->robot_hz = m_sliders[SLD_ROBOT].value;
         target->effects_enabled = m_isOn ? 1 : 0;
+    }
+
+    EffectProfile CaptureCurrentProfile(const std::wstring& name) const {
+        EffectProfile ep;
+        ep.name = name;
+        ep.isBuiltin = false;
+        ep.gain = m_sliders[SLD_GAIN].value;
+        ep.bass = m_bassOn;
+        ep.bassDb = m_sliders[SLD_BASS].value;
+        ep.distortion = m_sliders[SLD_DIST].value;
+        ep.clipping = m_sliders[SLD_CLIP].value;
+        ep.limiter = m_limiterOn;
+        ep.limiterThresh = m_sliders[SLD_LIMITER].value;
+        ep.gate = m_gateOn;
+        ep.gateThresh = m_sliders[SLD_GATE].value;
+        ep.delay = m_delayOn;
+        ep.delayTime = m_sliders[SLD_DELAY_TIME].value;
+        ep.delayFb = m_sliders[SLD_DELAY_FB].value;
+        ep.eq = m_eqOn;
+        ep.pitch = m_pitchOn;
+        ep.pitchSemi = m_sliders[SLD_PITCH].value;
+        ep.robot = m_robotOn;
+        ep.robotHz = m_sliders[SLD_ROBOT].value;
+        return ep;
     }
 
     void ApplyProfile(int index) {
@@ -2154,19 +2741,41 @@ private:
         m_sliders[SLD_DELAY_TIME].value = p.delayTime;
         m_sliders[SLD_DELAY_FB].value   = p.delayFb;
         m_eqOn                          = p.eq;
+        m_pitchOn                       = p.pitch;
+        m_sliders[SLD_PITCH].value      = p.pitchSemi;
+        m_robotOn                       = p.robot;
+        m_sliders[SLD_ROBOT].value      = p.robotHz;
         SyncStateToShared();
         InvalidateRect(m_hwnd, nullptr, FALSE);
     }
 
     void InitBuiltinProfiles() {
+        auto mk = [](const wchar_t* name, float gain, float dist, float clip, bool lim, float limT, bool delay, float dt, float dfb,
+                     bool gate, float gt, bool eq, bool bass, float bdb,
+                     bool pitch = false, float semi = 0.0f, bool robot = false, float rhz = 50.0f) {
+            EffectProfile p;
+            p.name = name; p.isBuiltin = true;
+            p.gain = gain; p.distortion = dist; p.clipping = clip;
+            p.limiter = lim; p.limiterThresh = limT;
+            p.delay = delay; p.delayTime = dt; p.delayFb = dfb;
+            p.gate = gate; p.gateThresh = gt;
+            p.eq = eq; p.bass = bass; p.bassDb = bdb;
+            p.pitch = pitch; p.pitchSemi = semi; p.robot = robot; p.robotHz = rhz;
+            return p;
+        };
+        // The first seven keep their v2 order so saved indices keep pointing at the same modes.
         m_profiles = {
-            { L"Temiz Ses (Passthrough)",  true,  1.0f,  1.0f, 1.00f, false, 0.80f, false, 0.30f, 0.50f, false, 0.005f, false, false, 0.0f },
-            { L"Derin Bas (Bass Boost)",   true,  2.5f,  1.0f, 1.00f, true,  0.95f, false, 0.30f, 0.50f, false, 0.005f, false, true,  18.0f },
-            { L"Ses Arttırma (Boost)",     true,  5.0f,  1.0f, 1.00f, true,  0.95f, false, 0.30f, 0.50f, false, 0.005f, false, true,  8.0f },
-            { L"Kızarmış Mikrofon",        true, 10.0f, 30.0f, 0.35f, true,  0.80f, false, 0.30f, 0.50f, false, 0.005f, false, false, 0.0f },
-            { L"Cinnet Modu (Earrape)",    true, 40.0f, 85.0f, 0.05f, false, 0.80f, false, 0.30f, 0.50f, false, 0.005f, false, true,  15.0f },
-            { L"Telsiz / Polis Efekti",    true,  3.0f,  8.0f, 0.60f, true,  0.85f, true,  0.22f, 0.35f, false, 0.005f, true,  false, 0.0f },
-            { L"Yankılı Stüdyo",           true,  1.8f,  1.0f, 1.00f, true,  0.95f, true,  0.25f, 0.45f, false, 0.005f, false, false, 0.0f }
+            mk(L"Temiz Ses (Passthrough)",  1.0f,  1.0f, 1.00f, false, 0.80f, false, 0.30f, 0.50f, false, 0.005f, false, false, 0.0f),
+            mk(L"Derin Bas (Bass Boost)",   2.5f,  1.0f, 1.00f, true,  0.95f, false, 0.30f, 0.50f, false, 0.005f, false, true,  18.0f),
+            mk(L"Ses Arttırma (Boost)",     5.0f,  1.0f, 1.00f, true,  0.95f, false, 0.30f, 0.50f, false, 0.005f, false, true,  8.0f),
+            mk(L"Kızarmış Mikrofon",       10.0f, 30.0f, 0.35f, true,  0.80f, false, 0.30f, 0.50f, false, 0.005f, false, false, 0.0f),
+            mk(L"Cinnet Modu (Earrape)",   40.0f, 85.0f, 0.05f, false, 0.80f, false, 0.30f, 0.50f, false, 0.005f, false, true,  15.0f),
+            mk(L"Telsiz / Polis Efekti",    3.0f,  8.0f, 0.60f, true,  0.85f, true,  0.22f, 0.35f, false, 0.005f, true,  false, 0.0f),
+            mk(L"Yankılı Stüdyo",           1.8f,  1.0f, 1.00f, true,  0.95f, true,  0.25f, 0.45f, false, 0.005f, false, false, 0.0f),
+            mk(L"Dev Sesi (Kalın Ses)",     1.6f,  1.0f, 1.00f, true,  0.95f, false, 0.30f, 0.50f, true,  0.006f, false, true,  9.0f,  true, -5.0f),
+            mk(L"Sincap Sesi (İnce Ses)",   1.4f,  1.0f, 1.00f, true,  0.95f, false, 0.30f, 0.50f, true,  0.006f, false, false, 0.0f,  true,  7.0f),
+            mk(L"Robot Ses",                1.8f,  2.0f, 1.00f, true,  0.90f, true,  0.06f, 0.25f, true,  0.006f, false, false, 0.0f,  false, 0.0f, true, 55.0f),
+            mk(L"Şeytan Modu",              2.2f,  6.0f, 0.80f, true,  0.90f, true,  0.12f, 0.25f, true,  0.006f, false, true,  12.0f, true, -9.0f)
         };
     }
 
@@ -2195,6 +2804,10 @@ private:
             m_sliders[SLD_DELAY_TIME].value = m_savedLive.delay_time;
             m_sliders[SLD_DELAY_FB].value   = m_savedLive.delay_feedback;
             m_eqOn                          = (m_savedLive.eq_enabled != 0);
+            m_pitchOn                       = (m_savedLive.pitch_enabled != 0);
+            m_sliders[SLD_PITCH].value      = m_savedLive.pitch_semitones;
+            m_robotOn                       = (m_savedLive.robot_enabled != 0);
+            m_sliders[SLD_ROBOT].value      = m_savedLive.robot_hz;
         } else if (selProf >= 0 && selProf < static_cast<int>(m_profiles.size())) {
             ApplyProfile(selProf);
         }
@@ -2214,26 +2827,11 @@ private:
         if (name.empty()) return;
         for (const auto& p : m_profiles) {
             if (p.isBuiltin && EqualsIgnoreCase(p.name, name)) {
-                MessageBoxW(m_hwnd, L"Hazır modların üzerine yazılamaz.", L"notbas v2", MB_ICONWARNING);
+                MessageBoxW(m_hwnd, L"Hazır modların üzerine yazılamaz.", APP_TITLE, MB_ICONWARNING);
                 return;
             }
         }
-        EffectProfile ep;
-        ep.name = name;
-        ep.isBuiltin = false;
-        ep.gain = m_sliders[SLD_GAIN].value;
-        ep.bass = m_bassOn;
-        ep.bassDb = m_sliders[SLD_BASS].value;
-        ep.distortion = m_sliders[SLD_DIST].value;
-        ep.clipping = m_sliders[SLD_CLIP].value;
-        ep.limiter = m_limiterOn;
-        ep.limiterThresh = m_sliders[SLD_LIMITER].value;
-        ep.gate = m_gateOn;
-        ep.gateThresh = m_sliders[SLD_GATE].value;
-        ep.delay = m_delayOn;
-        ep.delayTime = m_sliders[SLD_DELAY_TIME].value;
-        ep.delayFb = m_sliders[SLD_DELAY_FB].value;
-        ep.eq = m_eqOn;
+        EffectProfile ep = CaptureCurrentProfile(name);
 
         int idx = -1;
         for (size_t i = 0; i < m_profiles.size(); ++i) {
@@ -2255,7 +2853,7 @@ private:
         int sel = static_cast<int>(SendMessageW(m_cmbProfiles, CB_GETCURSEL, 0, 0));
         if (sel < 0 || sel >= static_cast<int>(m_profiles.size())) return;
         if (m_profiles[sel].isBuiltin) {
-            MessageBoxW(m_hwnd, L"Hazır modlar silinemez.", L"notbas v2", MB_ICONWARNING);
+            MessageBoxW(m_hwnd, L"Hazır modlar silinemez.", APP_TITLE, MB_ICONWARNING);
             return;
         }
         m_profiles.erase(m_profiles.begin() + sel);
@@ -2272,34 +2870,27 @@ private:
         WritePrivateProfileStringW(L"General", L"EffectsEnabled", m_isOn ? L"1" : L"0", ini.c_str());
 
         int selProf = static_cast<int>(SendMessageW(m_cmbProfiles, CB_GETCURSEL, 0, 0));
-        if (selProf >= 0) {
+        if (selProf >= 0 && selProf < static_cast<int>(m_profiles.size())) {
             WritePrivateProfileStringW(L"General", L"ActiveProfileIdx", std::to_wstring(selProf).c_str(), ini.c_str());
+            WritePrivateProfileStringW(L"General", L"ActiveProfileName", m_profiles[selProf].name.c_str(), ini.c_str());
         }
         int selMic = static_cast<int>(SendMessageW(m_cmbMics, CB_GETCURSEL, 0, 0));
         if (selMic >= 0 && selMic < static_cast<int>(m_mics.size())) {
             WritePrivateProfileStringW(L"General", L"SelectedMicGuid", m_mics[selMic].guid.c_str(), ini.c_str());
         }
-
-        wchar_t activeData[256];
-        StringCchPrintfW(activeData, 256, L"%.3f|%.3f|%.3f|%d|%.3f|%d|%.3f|%.3f|%d|%.4f|%d|%d|%.3f",
-            m_sliders[SLD_GAIN].value, m_sliders[SLD_DIST].value, m_sliders[SLD_CLIP].value,
-            m_limiterOn ? 1 : 0, m_sliders[SLD_LIMITER].value,
-            m_delayOn ? 1 : 0, m_sliders[SLD_DELAY_TIME].value, m_sliders[SLD_DELAY_FB].value,
-            m_gateOn ? 1 : 0, m_sliders[SLD_GATE].value,
-            m_eqOn ? 1 : 0, m_bassOn ? 1 : 0, m_sliders[SLD_BASS].value);
-        WritePrivateProfileStringW(L"General", L"ActiveState", activeData, ini.c_str());
+        WritePrivateProfileStringW(L"General", L"CheckUpdates", m_checkUpdates ? L"1" : L"0", ini.c_str());
+        WritePrivateProfileStringW(L"General", L"ActiveState", SerializeProfile(CaptureCurrentProfile(L"")).c_str(), ini.c_str());
 
         int count = 0;
         for (const auto& p : m_profiles) {
             if (p.isBuiltin) continue;
             std::wstring sec = L"Profile_" + std::to_wstring(count++);
             WritePrivateProfileStringW(sec.c_str(), L"Name", p.name.c_str(), ini.c_str());
-            wchar_t data[256];
-            StringCchPrintfW(data, 256, L"%.3f|%.3f|%.3f|%d|%.3f|%d|%.3f|%.3f|%d|%.4f|%d|%d|%.3f",
-                p.gain, p.distortion, p.clipping, p.limiter ? 1 : 0, p.limiterThresh,
-                p.delay ? 1 : 0, p.delayTime, p.delayFb, p.gate ? 1 : 0, p.gateThresh,
-                p.eq ? 1 : 0, p.bass ? 1 : 0, p.bassDb);
-            WritePrivateProfileStringW(sec.c_str(), L"Data", data, ini.c_str());
+            WritePrivateProfileStringW(sec.c_str(), L"Data", SerializeProfile(p).c_str(), ini.c_str());
+        }
+        // Drop sections of deleted profiles so they do not linger in the file.
+        for (int i = count; i < count + 16; ++i) {
+            WritePrivateProfileStringW((L"Profile_" + std::to_wstring(i)).c_str(), nullptr, nullptr, ini.c_str());
         }
         WritePrivateProfileStringW(L"General", L"UserProfileCount", std::to_wstring(count).c_str(), ini.c_str());
     }
@@ -2320,27 +2911,33 @@ private:
         GetPrivateProfileStringW(L"General", L"SelectedMicGuid", L"", micGuidBuf, 128, ini.c_str());
         m_savedMicGuid = micGuidBuf;
 
-        wchar_t activeBuf[256]{};
-        GetPrivateProfileStringW(L"General", L"ActiveState", L"", activeBuf, 256, ini.c_str());
+        m_checkUpdates = (GetPrivateProfileIntW(L"General", L"CheckUpdates", 1, ini.c_str()) != 0);
+        wchar_t profNameBuf[128]{};
+        GetPrivateProfileStringW(L"General", L"ActiveProfileName", L"", profNameBuf, 128, ini.c_str());
+
+        wchar_t activeBuf[320]{};
+        GetPrivateProfileStringW(L"General", L"ActiveState", L"", activeBuf, 320, ini.c_str());
         if (activeBuf[0]) {
-            InitDefaultNotBasState(&m_savedLive);
-            int lim = 0, del = 0, gate = 0, eq = 0, bass = 0;
-            float g = 1.f, d = 1.f, c = 1.f, lth = .8f, dt = .3f, df = .5f, gth = .005f, bdb = 0.f;
-            if (swscanf_s(activeBuf, L"%f|%f|%f|%d|%f|%d|%f|%f|%d|%f|%d|%d|%f",
-                &g, &d, &c, &lim, &lth, &del, &dt, &df, &gate, &gth, &eq, &bass, &bdb) >= 13) {
-                m_savedLive.gain = g;
-                m_savedLive.distortion = d;
-                m_savedLive.clipping = c;
-                m_savedLive.limiter_enabled = lim;
-                m_savedLive.limiter_threshold = lth;
-                m_savedLive.delay_enabled = del;
-                m_savedLive.delay_time = dt;
-                m_savedLive.delay_feedback = df;
-                m_savedLive.noise_gate_enabled = gate;
-                m_savedLive.noise_gate_threshold = gth;
-                m_savedLive.eq_enabled = eq;
-                m_savedLive.bass_boost_enabled = bass;
-                m_savedLive.bass_boost_db = bdb;
+            EffectProfile live;
+            if (ParseProfile(activeBuf, live)) {
+                InitDefaultNotBasState(&m_savedLive);
+                m_savedLive.gain = live.gain;
+                m_savedLive.distortion = live.distortion;
+                m_savedLive.clipping = live.clipping;
+                m_savedLive.limiter_enabled = live.limiter ? 1 : 0;
+                m_savedLive.limiter_threshold = live.limiterThresh;
+                m_savedLive.delay_enabled = live.delay ? 1 : 0;
+                m_savedLive.delay_time = live.delayTime;
+                m_savedLive.delay_feedback = live.delayFb;
+                m_savedLive.noise_gate_enabled = live.gate ? 1 : 0;
+                m_savedLive.noise_gate_threshold = live.gateThresh;
+                m_savedLive.eq_enabled = live.eq ? 1 : 0;
+                m_savedLive.bass_boost_enabled = live.bass ? 1 : 0;
+                m_savedLive.bass_boost_db = live.bassDb;
+                m_savedLive.pitch_enabled = live.pitch ? 1 : 0;
+                m_savedLive.pitch_semitones = live.pitchSemi;
+                m_savedLive.robot_enabled = live.robot ? 1 : 0;
+                m_savedLive.robot_hz = live.robotHz;
                 m_hasSavedLiveValues = true;
             }
         }
@@ -2348,26 +2945,38 @@ private:
         int count = GetPrivateProfileIntW(L"General", L"UserProfileCount", 0, ini.c_str());
         for (int i = 0; i < count && i < 64; ++i) {
             std::wstring sec = L"Profile_" + std::to_wstring(i);
-            wchar_t nameBuf[128]{}, dataBuf[256]{};
+            wchar_t nameBuf[128]{}, dataBuf[320]{};
             GetPrivateProfileStringW(sec.c_str(), L"Name", L"", nameBuf, 128, ini.c_str());
-            GetPrivateProfileStringW(sec.c_str(), L"Data", L"", dataBuf, 256, ini.c_str());
+            GetPrivateProfileStringW(sec.c_str(), L"Data", L"", dataBuf, 320, ini.c_str());
             if (!nameBuf[0] || !dataBuf[0]) continue;
             EffectProfile ep;
             ep.name = nameBuf;
             ep.isBuiltin = false;
-            int lim = 0, del = 0, gate = 0, eq = 0, bass = 0;
-            if (swscanf_s(dataBuf, L"%f|%f|%f|%d|%f|%d|%f|%f|%d|%f|%d|%d|%f",
-                &ep.gain, &ep.distortion, &ep.clipping, &lim, &ep.limiterThresh,
-                &del, &ep.delayTime, &ep.delayFb, &gate, &ep.gateThresh,
-                &eq, &bass, &ep.bassDb) >= 11) {
-                ep.limiter = (lim != 0);
-                ep.delay = (del != 0);
-                ep.gate = (gate != 0);
-                ep.eq = (eq != 0);
-                ep.bass = (bass != 0);
+            if (ParseProfile(dataBuf, ep)) {
+                // A user profile named like a new built-in mode would be unselectable/unsaveable: rename it.
+                for (const auto& b : m_profiles) {
+                    if (b.isBuiltin && EqualsIgnoreCase(b.name, ep.name)) { ep.name += L" (Benim)"; break; }
+                }
                 m_profiles.push_back(ep);
             }
         }
+
+        // Prefer the saved profile *name*: indices of user profiles shift when built-in modes are added.
+        if (profNameBuf[0]) {
+            for (size_t i = 0; i < m_profiles.size(); ++i) {
+                if (EqualsIgnoreCase(m_profiles[i].name, profNameBuf)) { m_savedProfileIdx = static_cast<int>(i); break; }
+            }
+        } else if (m_savedProfileIdx >= V2_BUILTIN_COUNT) {
+            // v2 settings file: user profiles started right after the 7 original modes.
+            m_savedProfileIdx += static_cast<int>(BuiltinCount()) - V2_BUILTIN_COUNT;
+        }
+    }
+
+    static constexpr int V2_BUILTIN_COUNT = 7;
+    size_t BuiltinCount() const {
+        size_t n = 0;
+        for (const auto& p : m_profiles) if (p.isBuiltin) ++n;
+        return n;
     }
 
     void OpenSharedState() {
@@ -2379,6 +2988,13 @@ private:
             m_pShared = static_cast<NotBasSharedState*>(MapViewOfFile(m_hMap, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(NotBasSharedState)));
             if (m_pShared && m_pShared->magic != NOTBAS_STATE_MAGIC) {
                 InitDefaultNotBasState(m_pShared);
+            } else if (m_pShared && m_pShared->version < NOTBAS_STATE_VERSION) {
+                // Upgrade a v2 state file in place: keep telemetry, initialise the appended v3 fields.
+                m_pShared->pitch_enabled = 0;
+                m_pShared->pitch_semitones = 0.0f;
+                m_pShared->robot_enabled = 0;
+                m_pShared->robot_hz = 50.0f;
+                m_pShared->version = NOTBAS_STATE_VERSION;
             }
         }
     }
@@ -2430,6 +3046,14 @@ private:
     bool m_showHelp = false;
     bool m_waitingHotkey = false;
     bool m_bypassSuspected = false;
+    bool m_busy = false;
+    ULONGLONG m_busyStart = 0;
+    std::wstring m_busyTitle;
+    std::wstring m_updateTag;
+    bool m_checkUpdates = true;
+    float m_scale = 1.0f;
+    bool m_pitchOn = false;
+    bool m_robotOn = false;
     UINT m_hotkeyVk = VK_F6;
     float m_currentPeak = 0.0f;
     float m_lastOutPeak = 0.0f;
@@ -2454,25 +3078,38 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     if (argv && argc >= 2) {
         std::wstring cmd = argv[1];
         bool quiet = false;
+        std::wstring nonce;
         for (int i = 1; i < argc; ++i) {
             if (_wcsicmp(argv[i], L"--quiet") == 0) quiet = true;
             if (_wcsicmp(argv[i], L"--tray") == 0 || _wcsicmp(argv[i], L"--minimized") == 0) startMinimized = true;
+            if (_wcsicmp(argv[i], L"--nonce") == 0 && i + 1 < argc) nonce = argv[i + 1];
         }
-        if (cmd == L"--install-guid" && argc >= 3) {
-            std::wstring msg;
-            int rc = RunInstallCli(argv[2], msg);
-            if (!quiet) MessageBoxW(nullptr, msg.c_str(), L"notbas v2", rc == 0 ? MB_ICONINFORMATION : MB_ICONERROR);
+        auto finishCli = [&](int rc, const std::wstring& msg) {
+            if (!nonce.empty()) WriteResultFile(nonce, rc, msg);
+            if (!quiet) MessageBoxW(nullptr, msg.c_str(), APP_TITLE, rc == 0 ? MB_ICONINFORMATION : MB_ICONERROR);
             LocalFree(argv);
             CoUninitialize();
             return rc;
+        };
+        if (cmd == L"--install-guid" && argc >= 3) {
+            std::wstring msg;
+            int rc = RunInstallCli(argv[2], msg);
+            return finishCli(rc, msg);
         }
         if (cmd == L"--uninstall-guid" && argc >= 3) {
             std::wstring msg;
             int rc = RunUninstallCli(argv[2], msg);
-            if (!quiet) MessageBoxW(nullptr, msg.c_str(), L"notbas v2", rc == 0 ? MB_ICONINFORMATION : MB_ICONERROR);
+            return finishCli(rc, msg);
+        }
+        if (cmd == L"--uninstall-all") {
+            std::wstring msg;
+            int rc = RunUninstallAllCli(msg);
+            return finishCli(rc, msg);
+        }
+        if (cmd == L"--version") {
             LocalFree(argv);
             CoUninitialize();
-            return rc;
+            return NOTBAS_ENGINE_VERSION;
         }
     }
     if (argv) LocalFree(argv);

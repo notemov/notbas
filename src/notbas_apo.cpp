@@ -1,4 +1,4 @@
-#define INITGUID
+﻿#define INITGUID
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -14,7 +14,10 @@
 #include <audioenginebaseapo.h>
 #include <audioengineextensionapo.h>
 #include <baseaudioprocessingobject.h>
+#include <xmmintrin.h>
+#include <pmmintrin.h>
 #include "shared_state.h"
+#include "notbas_dsp.h"
 
 #pragma comment(lib, "audiobaseprocessingobject.lib")
 #pragma comment(lib, "audiomediatypecrt.lib")
@@ -27,15 +30,26 @@ namespace {
 HMODULE g_hModule = nullptr;
 volatile LONG g_cModuleRef = 0;
 
-static constexpr UINT32 MAX_CHANNELS = 8;
-static constexpr float MAX_DELAY_SECONDS = 2.0f;
-static constexpr UINT32 MAX_DELAY_FRAMES = 384000; // 2s * 192kHz
+static constexpr UINT32 MAX_CHANNELS = notbas::DSP_MAX_CHANNELS;
 
-inline float ClampFloat(float v, float lo, float hi) {
-    if (!(v == v)) return 0.0f;
-    if (v < lo) return lo;
-    if (v > hi) return hi;
-    return v;
+// Flush-to-zero / denormals-are-zero for the audio thread: IIR filter tails decaying into
+// denormal range can otherwise cost 100x CPU inside audiodg.exe. Restores MXCSR on scope exit.
+class ScopedDenormalGuard {
+public:
+    ScopedDenormalGuard() : m_saved(_mm_getcsr()) { _mm_setcsr(m_saved | 0x8040); }
+    ~ScopedDenormalGuard() { _mm_setcsr(m_saved); }
+private:
+    unsigned int m_saved;
+};
+
+LONGLONG QpcFrequency() {
+    static LONGLONG s_freq = 0;
+    if (s_freq == 0) {
+        LARGE_INTEGER f{};
+        QueryPerformanceFrequency(&f);
+        s_freq = f.QuadPart ? f.QuadPart : 1;
+    }
+    return s_freq;
 }
 
 class CNotBasAPO final :
@@ -69,7 +83,7 @@ public:
           m_pUnkOuter(pUnkOuter ? pUnkOuter : static_cast<IUnknown*>(&m_innerUnknown))
     {
         InterlockedIncrement(&g_cModuleRef);
-        ResetFilterState();
+        QpcFrequency();
         OpenSharedMemory();
         if (m_pShared && m_bSharedWritable) {
             InterlockedIncrement(&m_pShared->apo_instances);
@@ -80,7 +94,7 @@ public:
         if (m_pShared && m_bSharedWritable) {
             InterlockedDecrement(&m_pShared->apo_instances);
         }
-        FreeDelayBuffer();
+        m_dsp.Release();
         CloseSharedMemory();
         InterlockedDecrement(&g_cModuleRef);
     }
@@ -176,11 +190,8 @@ public:
     }
 
     STDMETHOD(Reset)(void) override {
-        ResetFilterState();
-        if (m_pDelayBuffer && m_delayBufSamples > 0) {
-            memset(m_pDelayBuffer, 0, m_delayBufSamples * sizeof(float));
-        }
-        m_delayWritePtr = 0;
+        m_dsp.ResetState();
+        m_smoothedInPeak = 0.0f;
         return CBaseAudioProcessingObject::Reset();
     }
 
@@ -211,36 +222,21 @@ public:
             }
         }
 
-        UINT32 bufCh = (m_channels <= MAX_CHANNELS) ? m_channels : MAX_CHANNELS;
-        UINT32 maxFrames = static_cast<UINT32>(m_sampleRate * MAX_DELAY_SECONDS);
-        if (maxFrames > MAX_DELAY_FRAMES) maxFrames = MAX_DELAY_FRAMES;
-        if (maxFrames < 4096) maxFrames = 4096;
-
-        m_delayBufFrames = maxFrames;
-        m_delayBufChannels = bufCh;
-        size_t totalFloats = static_cast<size_t>(maxFrames) * bufCh;
-
-        FreeDelayBuffer();
-        m_pDelayBuffer = static_cast<float*>(VirtualAlloc(nullptr, totalFloats * sizeof(float), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
-        if (m_pDelayBuffer) {
-            VirtualLock(m_pDelayBuffer, totalFloats * sizeof(float));
-            m_delayBufSamples = totalFloats;
-        } else {
-            m_delayBufSamples = 0;
-        }
-        m_delayWritePtr = 0;
-        ResetFilterState();
+        // Allocation happens here (non-real-time); APOProcess never allocates.
+        m_dsp.Prepare(m_sampleRate, m_channels);
+        m_smoothedInPeak = 0.0f;
+        m_loadSm = 0.0f;
 
         if (m_pShared && m_bSharedWritable) {
             m_pShared->active_sample_rate = static_cast<UINT32>(m_sampleRate);
             m_pShared->active_channels = m_channels;
+            m_pShared->engine_version = NOTBAS_ENGINE_VERSION;
         }
         return S_OK;
     }
 
     STDMETHOD(UnlockForProcess)(void) override {
-        FreeDelayBuffer();
-        ResetFilterState();
+        m_dsp.Release();
         return CBaseAudioProcessingObject::UnlockForProcess();
     }
 
@@ -328,208 +324,75 @@ public:
             return;
         }
 
-        bool  fxOn       = false;
-        float gain       = 1.0f;
-        float dist       = 1.0f;
-        float clip       = 1.0f;
-        bool  limOn      = false;
-        float limThresh  = 0.8f;
-        bool  gateOn     = false;
-        float gateThresh = 0.005f;
-        bool  delayOn    = false;
-        float delayTime  = 0.3f;
-        float delayFb    = 0.5f;
-        bool  eqOn       = false;
-        bool  bassOn     = false;
-        float bassDb     = 0.0f;
+        ScopedDenormalGuard denormGuard;
+        LARGE_INTEGER t0{};
+        QueryPerformanceCounter(&t0);
 
-        if (m_pShared && m_pShared->magic == NOTBAS_STATE_MAGIC) {
-            fxOn       = (m_pShared->effects_enabled != 0);
-            gain       = ClampFloat(m_pShared->gain, 0.0f, 50.0f);
-            dist       = ClampFloat(m_pShared->distortion, 1.0f, 100.0f);
-            clip       = ClampFloat(m_pShared->clipping, 0.01f, 1.0f);
-            limOn      = (m_pShared->limiter_enabled != 0);
-            limThresh  = ClampFloat(m_pShared->limiter_threshold, 0.1f, 1.0f);
-            gateOn     = (m_pShared->noise_gate_enabled != 0);
-            gateThresh = ClampFloat(m_pShared->noise_gate_threshold, 0.001f, 0.05f);
-            delayOn    = (m_pShared->delay_enabled != 0);
-            delayTime  = ClampFloat(m_pShared->delay_time, 0.05f, 1.0f);
-            delayFb    = ClampFloat(m_pShared->delay_feedback, 0.0f, 0.9f);
-            eqOn       = (m_pShared->eq_enabled != 0);
-            bassOn     = (m_pShared->bass_boost_enabled != 0);
-            bassDb     = ClampFloat(m_pShared->bass_boost_db, 0.0f, 30.0f);
-
-            if (m_bSharedWritable) {
-                InterlockedIncrement64(&m_pShared->apo_heartbeat);
-                m_pShared->last_tick_ms = GetTickCount64();
-                m_pShared->active_sample_rate = static_cast<UINT32>(m_sampleRate);
-                m_pShared->active_channels = channels;
-            }
+        const notbas::DspParams params = notbas::ReadDspParams(m_pShared);
+        const bool writable = (m_pShared && m_bSharedWritable);
+        if (writable && m_pShared->magic == NOTBAS_STATE_MAGIC) {
+            InterlockedIncrement64(&m_pShared->apo_heartbeat);
+            m_pShared->last_tick_ms = GetTickCount64();
+            m_pShared->active_sample_rate = static_cast<UINT32>(m_sampleRate);
+            m_pShared->active_channels = channels;
+            m_pShared->engine_version = NOTBAS_ENGINE_VERSION;
+            m_pShared->processed_frames = m_pShared->processed_frames + frames;
         }
+
+        const bool dspActive = params.fxOn || m_dsp.IsActive();
 
         if (inSilent || !inBuf) {
             m_smoothedInPeak *= 0.7f;
-            if (m_pShared && m_bSharedWritable) m_pShared->current_volume_peak = m_smoothedInPeak;
+            if (writable) m_pShared->current_volume_peak = m_smoothedInPeak;
 
-            if (!fxOn || !delayOn || !m_pDelayBuffer) {
+            // Only the delay line (echo tail) produces sound from silence.
+            if (!dspActive || !params.delayOn) {
                 if (inBuf != outBuf) {
                     memset(outBuf, 0, totalSamples * sizeof(float));
                 }
                 pOut->u32ValidFrameCount = frames;
                 pOut->u32BufferFlags = BUFFER_SILENT;
-                if (m_pShared && m_bSharedWritable) m_pShared->output_volume_peak = 0.0f;
+                if (writable) {
+                    m_pShared->output_volume_peak = 0.0f;
+                    PublishLoad(t0, frames);
+                }
                 return;
             }
             memset(outBuf, 0, totalSamples * sizeof(float));
         } else {
+            // Copy (or sanitize in place) and meter the input.
             float rawPeak = 0.0f;
             for (size_t i = 0; i < totalSamples; ++i) {
-                float s = inBuf[i];
-                if (!(s == s)) s = 0.0f;
-                float a = fabsf(s);
+                const float s = notbas::SanitizeSample(inBuf[i]);
+                const float a = fabsf(s);
                 if (a > rawPeak) rawPeak = a;
-                if (outBuf != inBuf) outBuf[i] = s;
+                outBuf[i] = s;
             }
             m_smoothedInPeak = m_smoothedInPeak * 0.7f + rawPeak * 0.3f;
-            if (m_pShared && m_bSharedWritable) m_pShared->current_volume_peak = m_smoothedInPeak;
+            if (writable) m_pShared->current_volume_peak = m_smoothedInPeak;
 
-            if (!fxOn) {
+            if (!dspActive) {
                 pOut->u32ValidFrameCount = frames;
                 pOut->u32BufferFlags = BUFFER_VALID;
-                if (m_pShared && m_bSharedWritable) m_pShared->output_volume_peak = m_smoothedInPeak;
+                if (writable) {
+                    m_pShared->output_volume_peak = m_smoothedInPeak;
+                    PublishLoad(t0, frames);
+                }
                 return;
             }
         }
 
-        // 1. Noise Gate (smooth attack/release envelope)
-        if (gateOn && !inSilent) {
-            double sumSq = 0.0;
-            float blockPeak = 0.0f;
-            for (size_t i = 0; i < totalSamples; ++i) {
-                double v = outBuf[i];
-                float a = fabsf(outBuf[i]);
-                if (a > blockPeak) blockPeak = a;
-                sumSq += v * v;
-            }
-            float rms = static_cast<float>(sqrt(sumSq / static_cast<double>(totalSamples)));
-            float level = (blockPeak > rms * 2.0f) ? blockPeak * 0.5f : rms;
-            float targetGate = (level >= gateThresh) ? 1.0f : 0.02f;
-            float coeff = (targetGate > m_gateGain) ? 0.65f : 0.15f;
-            m_gateGain = m_gateGain * (1.0f - coeff) + targetGate * coeff;
-            if (m_gateGain < 0.999f) {
-                for (size_t i = 0; i < totalSamples; ++i) {
-                    outBuf[i] *= m_gateGain;
-                }
-            }
-        } else {
-            m_gateGain = 1.0f;
-        }
-
-        // 2. Low-Shelf Bass Boost (110 Hz, Q=0.707)
-        if (bassOn && bassDb > 0.1f) {
-            UpdateBassCoefficientsIfNeeded(bassDb);
-            const UINT32 procCh = (channels <= MAX_CHANNELS) ? channels : MAX_CHANNELS;
-            for (UINT32 f = 0; f < frames; ++f) {
-                for (UINT32 ch = 0; ch < procCh; ++ch) {
-                    size_t idx = static_cast<size_t>(f) * channels + ch;
-                    float x0 = outBuf[idx];
-                    float y0 = m_b0 * x0 + m_b1 * m_x1[ch] + m_b2 * m_x2[ch]
-                             - m_a1 * m_y1[ch] - m_a2 * m_y2[ch];
-                    m_x2[ch] = m_x1[ch];
-                    m_x1[ch] = x0;
-                    m_y2[ch] = m_y1[ch];
-                    m_y1[ch] = y0;
-                    outBuf[idx] = y0;
-                }
-            }
-        }
-
-        // 3. Aggressive Gain (gain^2), 4. Distortion (tanh), 5. Clipping
-        const float gainMult = gain * gain;
-        const bool applyGain = (fabsf(gain - 1.0f) > 1e-4f);
-        const bool applyDist = (dist > 1.0f);
-        const bool applyClip = (clip < 1.0f);
-
-        if (applyGain || applyDist || applyClip) {
-            for (size_t i = 0; i < totalSamples; ++i) {
-                float s = outBuf[i];
-                if (applyGain) s *= gainMult;
-                if (applyDist) {
-                    s = tanhf(s * dist * 5.0f);
-                    s = tanhf(s * 1.5f);
-                }
-                if (applyClip) {
-                    if (s > clip) s = clip;
-                    else if (s < -clip) s = -clip;
-                }
-                outBuf[i] = s;
-            }
-        }
-
-        // 6. EQ Telsiz (clean 400Hz-3.2kHz style bandpass + radio crunch, no Nyquist oscillation)
-        if (eqOn) {
-            const UINT32 procCh = (channels <= MAX_CHANNELS) ? channels : MAX_CHANNELS;
-            for (UINT32 f = 0; f < frames; ++f) {
-                for (UINT32 ch = 0; ch < procCh; ++ch) {
-                    size_t idx = static_cast<size_t>(f) * channels + ch;
-                    float cur = outBuf[idx];
-                    float hp = 0.92f * (m_lastEqHp[ch] + cur - m_lastEqSample[ch]);
-                    m_lastEqSample[ch] = cur;
-                    m_lastEqHp[ch] = hp;
-                    float lp = m_lastEqLp[ch] + 0.35f * (hp - m_lastEqLp[ch]);
-                    m_lastEqLp[ch] = lp;
-                    float v = tanhf(lp * 3.5f) * 0.70f;
-                    outBuf[idx] = v;
-                }
-            }
-        }
-
-        // 7. Limiter
-        if (limOn) {
-            float maxVal = 0.0f;
-            for (size_t i = 0; i < totalSamples; ++i) {
-                float a = fabsf(outBuf[i]);
-                if (a > maxVal) maxVal = a;
-            }
-            if (maxVal > limThresh && maxVal > 0.0f) {
-                float scale = limThresh / maxVal;
-                for (size_t i = 0; i < totalSamples; ++i) {
-                    outBuf[i] *= scale;
-                }
-            }
-        }
-
-        // 8. Delay
-        if (delayOn && delayTime > 0.0f && m_pDelayBuffer && m_delayBufFrames > frames + 1) {
-            UINT32 delayFrames = static_cast<UINT32>(delayTime * m_sampleRate);
-            if (delayFrames >= m_delayBufFrames) delayFrames = m_delayBufFrames - 1;
-            if (delayFrames > 0) {
-                const UINT32 procCh = (channels <= m_delayBufChannels) ? channels : m_delayBufChannels;
-                for (UINT32 f = 0; f < frames; ++f) {
-                    UINT32 readFrame = (m_delayWritePtr + m_delayBufFrames - delayFrames) % m_delayBufFrames;
-                    for (UINT32 ch = 0; ch < procCh; ++ch) {
-                        size_t audioIdx = static_cast<size_t>(f) * channels + ch;
-                        size_t rIdx = static_cast<size_t>(readFrame) * m_delayBufChannels + ch;
-                        size_t wIdx = static_cast<size_t>(m_delayWritePtr) * m_delayBufChannels + ch;
-
-                        float delayed = m_pDelayBuffer[rIdx];
-                        float mixed = ClampFloat(outBuf[audioIdx] + delayed * delayFb, -1.0f, 1.0f);
-                        outBuf[audioIdx] = mixed;
-                        m_pDelayBuffer[wIdx] = mixed;
-                    }
-                    m_delayWritePtr = (m_delayWritePtr + 1) % m_delayBufFrames;
-                }
-            }
-        }
+        m_dsp.Process(outBuf, frames, params);
 
         float outPeak = 0.0f;
         for (size_t i = 0; i < totalSamples; ++i) {
-            float s = ClampFloat(outBuf[i], -1.0f, 1.0f);
-            outBuf[i] = s;
-            float a = fabsf(s);
+            const float a = fabsf(outBuf[i]);
             if (a > outPeak) outPeak = a;
         }
-        if (m_pShared && m_bSharedWritable) m_pShared->output_volume_peak = outPeak;
+        if (writable) {
+            m_pShared->output_volume_peak = outPeak;
+            PublishLoad(t0, frames);
+        }
 
         pOut->u32ValidFrameCount = frames;
         pOut->u32BufferFlags = BUFFER_VALID;
@@ -548,49 +411,6 @@ public:
     }
 
 private:
-    void ResetFilterState() {
-        memset(m_lastEqSample, 0, sizeof(m_lastEqSample));
-        memset(m_lastEqHp, 0, sizeof(m_lastEqHp));
-        memset(m_lastEqLp, 0, sizeof(m_lastEqLp));
-        memset(m_x1, 0, sizeof(m_x1));
-        memset(m_x2, 0, sizeof(m_x2));
-        memset(m_y1, 0, sizeof(m_y1));
-        memset(m_y2, 0, sizeof(m_y2));
-        m_lastBassDb = -1.0f;
-        m_lastBassSr = 0.0f;
-        m_gateGain = 1.0f;
-    }
-
-    void UpdateBassCoefficientsIfNeeded(float dbGain) {
-        if (fabsf(dbGain - m_lastBassDb) < 0.05f && fabsf(m_sampleRate - m_lastBassSr) < 1.0f) {
-            return;
-        }
-        m_lastBassDb = dbGain;
-        m_lastBassSr = m_sampleRate;
-
-        const double fs = (m_sampleRate > 8000.0f) ? static_cast<double>(m_sampleRate) : 48000.0;
-        const double f0 = 110.0;
-        const double A  = pow(10.0, static_cast<double>(dbGain) / 40.0);
-        const double w0 = 2.0 * 3.14159265358979323846 * f0 / fs;
-        const double cosW = cos(w0);
-        const double sinW = sin(w0);
-        const double alpha = sinW / 2.0 * sqrt(2.0);
-        const double twoSqrtAAlpha = 2.0 * sqrt(A) * alpha;
-
-        const double b0 = A * ((A + 1.0) - (A - 1.0) * cosW + twoSqrtAAlpha);
-        const double b1 = 2.0 * A * ((A - 1.0) - (A + 1.0) * cosW);
-        const double b2 = A * ((A + 1.0) - (A - 1.0) * cosW - twoSqrtAAlpha);
-        const double a0 = (A + 1.0) + (A - 1.0) * cosW + twoSqrtAAlpha;
-        const double a1 = -2.0 * ((A - 1.0) + (A + 1.0) * cosW);
-        const double a2 = (A + 1.0) + (A - 1.0) * cosW - twoSqrtAAlpha;
-
-        m_b0 = static_cast<float>(b0 / a0);
-        m_b1 = static_cast<float>(b1 / a0);
-        m_b2 = static_cast<float>(b2 / a0);
-        m_a1 = static_cast<float>(a1 / a0);
-        m_a2 = static_cast<float>(a2 / a0);
-    }
-
     HRESULT NegotiateFloatFormat(
         IAudioMediaType* pOppositeFormat,
         IAudioMediaType* pRequestedFormat,
@@ -665,14 +485,6 @@ private:
         return S_FALSE;
     }
 
-    void FreeDelayBuffer() {
-        if (m_pDelayBuffer) {
-            VirtualFree(m_pDelayBuffer, 0, MEM_RELEASE);
-            m_pDelayBuffer = nullptr;
-            m_delayBufSamples = 0;
-        }
-    }
-
     void OpenSharedMemory() {
         if (m_pShared) return;
         m_bSharedWritable = false;
@@ -729,33 +541,33 @@ private:
     bool m_bSharedWritable = false;
     ULONGLONG m_lastMapRetryMs = 0;
 
+    // Publishes the share of the real-time budget this block used (smoothed, in percent).
+    void PublishLoad(const LARGE_INTEGER& t0, UINT32 frames) {
+        if (!m_pShared || !m_bSharedWritable || frames == 0 || m_sampleRate <= 0.0f) return;
+        LARGE_INTEGER t1{};
+        QueryPerformanceCounter(&t1);
+        const double spent = static_cast<double>(t1.QuadPart - t0.QuadPart) / static_cast<double>(QpcFrequency());
+        const double budget = static_cast<double>(frames) / static_cast<double>(m_sampleRate);
+        const float load = static_cast<float>(100.0 * spent / budget);
+        m_loadSm = m_loadSm * 0.9f + load * 0.1f;
+        m_pShared->dsp_load = m_loadSm;
+    }
+
     float  m_sampleRate = 48000.0f;
     UINT32 m_channels   = 1;
     float  m_smoothedInPeak = 0.0f;
-    float  m_gateGain = 1.0f;
-
-    float* m_pDelayBuffer = nullptr;
-    size_t m_delayBufSamples = 0;
-    UINT32 m_delayBufFrames = 0;
-    UINT32 m_delayBufChannels = 1;
-    UINT32 m_delayWritePtr = 0;
-
-    float  m_lastEqSample[MAX_CHANNELS]{};
-    float  m_lastEqHp[MAX_CHANNELS]{};
-    float  m_lastEqLp[MAX_CHANNELS]{};
-    float  m_x1[MAX_CHANNELS]{}, m_x2[MAX_CHANNELS]{}, m_y1[MAX_CHANNELS]{}, m_y2[MAX_CHANNELS]{};
-    float  m_b0 = 1.0f, m_b1 = 0.0f, m_b2 = 0.0f, m_a1 = 0.0f, m_a2 = 0.0f;
-    float  m_lastBassDb = -1.0f, m_lastBassSr = 0.0f;
+    float  m_loadSm = 0.0f;
+    notbas::NotBasDsp m_dsp;
 
     static CRegAPOProperties<1> sm_RegProperties;
 };
 
 CRegAPOProperties<1> CNotBasAPO::sm_RegProperties(
     CLSID_NotBasAPO,
-    L"NotBas v2 Audio Engine",
+    L"NotBas v3 Audio Engine",
     L"notbas",
-    2,
-    0,
+    NOTBAS_VER_MAJOR,
+    NOTBAS_VER_MINOR,
     __uuidof(IAudioProcessingObject),
     static_cast<APO_FLAG>(APO_FLAG_INPLACE | APO_FLAG_FRAMESPERSECOND_MUST_MATCH),
     1, 1,
@@ -825,7 +637,7 @@ HRESULT RegisterComServer(const wchar_t* dllPath) {
     LONG err = RegCreateKeyExW(HKEY_LOCAL_MACHINE, keyPath, 0, nullptr, 0, KEY_WRITE, nullptr, &hClsid, nullptr);
     if (err != ERROR_SUCCESS) return HRESULT_FROM_WIN32(err);
 
-    const wchar_t* desc = L"NotBas v2 Audio Engine";
+    const wchar_t* desc = L"NotBas v3 Audio Engine";
     RegSetValueExW(hClsid, nullptr, 0, REG_SZ, reinterpret_cast<const BYTE*>(desc), static_cast<DWORD>((wcslen(desc) + 1) * sizeof(wchar_t)));
 
     HKEY hInproc = nullptr;

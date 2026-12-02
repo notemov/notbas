@@ -1,12 +1,13 @@
 #pragma code_page(65001)
 #include <winresrc.h>
+#include "version.h"
 
 1 ICON "..\\assets\\notbas.ico"
 105 RCDATA "..\\assets\\logo_mark.png"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 2,2,0,0
- PRODUCTVERSION 2,2,0,0
+ FILEVERSION NOTBAS_VERSION_RC
+ PRODUCTVERSION NOTBAS_VERSION_RC
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS 0x40004L
@@ -18,13 +19,13 @@ BEGIN
         BLOCK "041f04b0"
         BEGIN
             VALUE "CompanyName", "notemov"
-            VALUE "FileDescription", "notbas v2 - Gercek Zamanli Ses ve Bas Studyosu"
-            VALUE "FileVersion", "2.2.0.0"
+            VALUE "FileDescription", "notbas v3 - Gercek Zamanli Ses, Bas ve Ses Degistirici Studyosu"
+            VALUE "FileVersion", NOTBAS_VERSION_RCSTR
             VALUE "InternalName", "notbas.exe"
             VALUE "LegalCopyright", "Copyright (c) 2026 notemov (MIT License)"
             VALUE "OriginalFilename", "notbas.exe"
             VALUE "ProductName", "notbas"
-            VALUE "ProductVersion", "2.2.0"
+            VALUE "ProductVersion", NOTBAS_VERSION_STR
         END
     END
     BLOCK "VarFileInfo"

@@ -1,0 +1,31 @@
+name: Build & Test
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build + engine/DSP test suite
+        shell: cmd
+        run: build.bat test
+
+      - name: Verify installer payload
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath build\NotBas_Kurulum.exe -ArgumentList '--verify-pack' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "verify-pack failed: $($p.ExitCode)" }
+          $p = Start-Process -FilePath build\notbas.exe -ArgumentList '--version' -Wait -PassThru
+          Write-Host "notbas engine version: $($p.ExitCode)"
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: NotBas_Kurulum
+          path: build/NotBas_Kurulum.exe

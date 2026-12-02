@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "shared_state.h"
+#include "version.h"
 
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
@@ -59,6 +60,30 @@ static const wchar_t* UNINST_EXE_PATH  = L"C:\\Program Files\\NotBas\\unins_notb
 static const wchar_t* REG_UNINST_KEY   = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\NotBas";
 static const wchar_t* REG_RUN_KEY      = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run";
 static const wchar_t* SETUP_WND_CLASS  = L"NotBasV2SetupWnd";
+static const wchar_t* SETUP_TITLE      = L"notbas v3 — Kurulum";
+static constexpr UINT WM_SETUP_DONE    = WM_APP + 11;
+static constexpr UINT_PTR TIMER_PROGRESS = 7;
+
+std::wstring GetInstalledVersion() {
+    HKEY h = nullptr;
+    std::wstring v;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\NotBas", 0, KEY_READ, &h) == ERROR_SUCCESS) {
+        wchar_t buf[64]{};
+        DWORD sz = sizeof(buf), type = 0;
+        if (RegQueryValueExW(h, L"DisplayVersion", nullptr, &type, reinterpret_cast<BYTE*>(buf), &sz) == ERROR_SUCCESS && type == REG_SZ) v = buf;
+        RegCloseKey(h);
+    }
+    return v;
+}
+
+std::wstring DescribeInstallError(DWORD code) {
+    switch (code) {
+    case 10: return L"Kurulum için yönetici izni gereklidir.";
+    case 11: return L"Program dosyaları C:\\Program Files\\NotBas konumuna yazılamadı (dosya kullanımda olabilir).";
+    case 1223: return L"Yönetici izni verilmedi; kurulum iptal edildi.";
+    default: return L"Kurulum sırasında hata oluştu (Kod: " + std::to_wstring(code) + L").";
+    }
+}
 
 struct MicCandidate {
     std::wstring name;
@@ -476,15 +501,15 @@ int PerformElevatedInstall(bool mkDesktop, bool mkStartMenu, bool autoConnectMic
     if (mkDesktop) {
         std::wstring lnk = GetDesktopShortcutPath();
         if (!lnk.empty()) {
-            CreateShortcut(lnk, INST_EXE_PATH, L"", INSTALL_DIR, L"notbas v2 — Gerçek Zamanlı Mikrofon Ses & Bas Stüdyosu");
+            CreateShortcut(lnk, INST_EXE_PATH, L"", INSTALL_DIR, L"notbas v3 — Gerçek Zamanlı Mikrofon Ses, Bas & Ses Değiştirici Stüdyosu");
         }
     }
     if (mkStartMenu) {
         std::wstring smDir = GetStartMenuDirPath();
         if (!smDir.empty()) {
             CreateDirectoryW(smDir.c_str(), nullptr);
-            CreateShortcut(smDir + L"\\notbas.lnk", INST_EXE_PATH, L"", INSTALL_DIR, L"notbas v2");
-            CreateShortcut(smDir + L"\\notbas Kaldır.lnk", UNINST_EXE_PATH, L"--uninstall", INSTALL_DIR, L"notbas v2 Kaldır");
+            CreateShortcut(smDir + L"\\notbas.lnk", INST_EXE_PATH, L"", INSTALL_DIR, L"notbas v3");
+            CreateShortcut(smDir + L"\\notbas Kaldır.lnk", UNINST_EXE_PATH, L"--uninstall", INSTALL_DIR, L"notbas v3 Kaldır");
         }
     }
 
@@ -501,17 +526,32 @@ int PerformElevatedInstall(bool mkDesktop, bool mkStartMenu, bool autoConnectMic
         wchar_t dateStr[16];
         StringCchPrintfW(dateStr, 16, L"%04u%02u%02u", st.wYear, st.wMonth, st.wDay);
 
-        setStr(L"DisplayName", L"notbas v2");
-        setStr(L"DisplayVersion", L"2.2.0");
+        DWORD totalBytes = 0;
+        for (int id : { RES_NOTBAS_EXE, RES_NOTBAS_DLL, RES_START_BAT, RES_LICENSE_TXT }) {
+            const BYTE* p = nullptr;
+            DWORD s = 0;
+            if (LoadEmbeddedResource(id, p, s)) totalBytes += s;
+        }
+        wchar_t selfExe[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, selfExe, MAX_PATH);
+        WIN32_FILE_ATTRIBUTE_DATA fad{};
+        if (GetFileAttributesExW(selfExe, GetFileExInfoStandard, &fad)) totalBytes += fad.nFileSizeLow;
+
+        setStr(L"DisplayName", L"notbas");
+        setStr(L"DisplayVersion", NOTBAS_VERSION_WSTR);
+        setDword(L"VersionMajor", NOTBAS_VER_MAJOR);
+        setDword(L"VersionMinor", NOTBAS_VER_MINOR);
         setStr(L"Publisher", L"notemov");
         setStr(L"InstallDate", dateStr);
         setStr(L"InstallLocation", INSTALL_DIR);
         setStr(L"DisplayIcon", INST_EXE_PATH);
         setStr(L"UninstallString", std::wstring(L"\"") + UNINST_EXE_PATH + L"\" --uninstall");
+        setStr(L"QuietUninstallString", std::wstring(L"\"") + UNINST_EXE_PATH + L"\" --do-uninstall");
         setStr(L"URLInfoAbout", L"https://github.com/notemov/notbas");
+        setStr(L"URLUpdateInfo", L"https://github.com/notemov/notbas/releases/latest");
         setDword(L"NoModify", 1);
         setDword(L"NoRepair", 1);
-        setDword(L"EstimatedSize", 1200);
+        setDword(L"EstimatedSize", totalBytes / 1024);
         RegCloseKey(hUninst);
     }
 
@@ -524,11 +564,17 @@ int PerformElevatedUninstall() {
     TerminateRunningNotBas();
     Sleep(200);
 
+    // One pass over every endpoint (also unplugged mics), a single audio-service restart,
+    // COM/APO unregistration and restoration of the protected-audiodg policy.
     if (GetFileAttributesW(INST_EXE_PATH) != INVALID_FILE_ATTRIBUTES) {
-        auto mics = GetCaptureMics();
-        for (const auto& m : mics) {
-            DWORD rc = 0;
-            RunChildAndWait(INST_EXE_PATH, L"--uninstall-guid \"" + m.guid + L"\" --quiet", rc);
+        DWORD rc = 0;
+        if (!RunChildAndWait(INST_EXE_PATH, L"--uninstall-all --quiet", rc) || rc != 0) {
+            // Fallback for an older notbas.exe without --uninstall-all
+            auto mics = GetCaptureMics();
+            for (const auto& m : mics) {
+                DWORD rc2 = 0;
+                RunChildAndWait(INST_EXE_PATH, L"--uninstall-guid \"" + m.guid + L"\" --quiet", rc2);
+            }
         }
     }
 
@@ -544,10 +590,25 @@ int PerformElevatedUninstall() {
 
     RegDeleteTreeW(HKEY_LOCAL_MACHINE, REG_UNINST_KEY);
 
-    // Delayed self-removal of C:\Program Files\NotBas after unins_notbas.exe exits
-    std::wstring cmd = L"cmd.exe /c ping -n 3 127.0.0.1 >nul & rmdir /s /q \"";
-    cmd += INSTALL_DIR;
-    cmd += L"\"";
+    // Engine state, per-mic registry backups and logs (all already restored by --uninstall-all).
+    std::wstring dataGlob = std::wstring(NOTBAS_DATA_DIR) + L"\\*";
+    WIN32_FIND_DATAW fd{};
+    HANDLE hFind = FindFirstFileW(dataGlob.c_str(), &fd);
+    if (hFind != INVALID_HANDLE_VALUE) {
+        do {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+                DeleteFileW((std::wstring(NOTBAS_DATA_DIR) + L"\\" + fd.cFileName).c_str());
+            }
+        } while (FindNextFileW(hFind, &fd));
+        FindClose(hFind);
+    }
+    RemoveDirectoryW(NOTBAS_DATA_DIR);
+
+    // Delayed removal of C:\Program Files\NotBas: retries for up to ~2 minutes until the
+    // uninstaller (which lives in that folder) has exited.
+    std::wstring dir = INSTALL_DIR;
+    std::wstring cmd = L"cmd.exe /d /c \"for /l %i in (1,1,60) do @(if exist \"" + dir + L"\" (rmdir /s /q \"" + dir +
+                       L"\" 2>nul & ping -n 3 127.0.0.1 >nul))\"";
     std::vector<wchar_t> buf(cmd.begin(), cmd.end());
     buf.push_back(L'\0');
     STARTUPINFOW si{ sizeof(si) };
@@ -614,6 +675,13 @@ public:
         else if (!mics.empty()) m_detectedMic = mics[0].name;
         else m_detectedMic = L"Aktif mikrofon bulunamadı (kurulum sonrası seçilebilir)";
 
+        m_installedVersion = GetInstalledVersion();
+        if (!m_installedVersion.empty()) {
+            m_statusText = (m_installedVersion == NOTBAS_VERSION_WSTR)
+                ? L"notbas " NOTBAS_VERSION_WSTR L" zaten kurulu — yeniden kurulacak (ayarlarınız korunur)."
+                : L"Mevcut sürüm v" + m_installedVersion + L" bulundu → v" NOTBAS_VERSION_WSTR L" sürümüne yükseltilecek (ayarlarınız korunur).";
+        }
+
         WNDCLASSEXW wc{ sizeof(wc) };
         wc.lpfnWndProc   = StaticWndProc;
         wc.hInstance     = hInst;
@@ -630,7 +698,7 @@ public:
         int sx = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;
         int sy = (GetSystemMetrics(SM_CYSCREEN) - h) / 2;
 
-        m_hwnd = CreateWindowExW(0, wc.lpszClassName, L"notbas v2 — Kurulum", style, sx, sy, w, h, nullptr, nullptr, hInst, this);
+        m_hwnd = CreateWindowExW(0, wc.lpszClassName, SETUP_TITLE, style, sx, sy, w, h, nullptr, nullptr, hInst, this);
         if (!m_hwnd) return false;
         BOOL dark = TRUE;
         DwmSetWindowAttribute(m_hwnd, 20, &dark, sizeof(dark));
@@ -685,16 +753,52 @@ private:
             OnMouseDown(static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp)));
             return 0;
         case WM_SETCURSOR:
-            if (LOWORD(lp) == HTCLIENT && m_hoverId != 0) {
+            if (LOWORD(lp) == HTCLIENT && m_hoverId != 0 && !m_installing) {
                 SetCursor(LoadCursorW(nullptr, IDC_HAND));
                 return TRUE;
             }
+            break;
+        case WM_TIMER:
+            if (wp == TIMER_PROGRESS && m_installing) {
+                // Ease towards 92 % while the elevated installer works; the real result completes it.
+                m_progress += (0.92f - m_progress) * 0.012f;
+                InvalidateRect(m_hwnd, nullptr, FALSE);
+            }
+            return 0;
+        case WM_SETUP_DONE:
+            OnInstallFinished(static_cast<DWORD>(wp));
+            return 0;
+        case WM_CLOSE:
+            if (m_installing) return 0;   // never abandon a half-finished install
             break;
         case WM_DESTROY:
             PostQuitMessage(0);
             return 0;
         }
         return DefWindowProcW(m_hwnd, msg, wp, lp);
+    }
+
+    struct InstallJob {
+        HWND hwnd = nullptr;
+        HANDLE hProcess = nullptr;   // elevated child, or null when installing in-process
+        bool desktop = true, startMenu = true, autoMic = true;
+    };
+
+    static DWORD WINAPI InstallThread(LPVOID param) {
+        auto* job = static_cast<InstallJob*>(param);
+        DWORD code = 1;
+        if (job->hProcess) {
+            if (WaitForSingleObject(job->hProcess, 240000) == WAIT_OBJECT_0) GetExitCodeProcess(job->hProcess, &code);
+            CloseHandle(job->hProcess);
+        } else {
+            CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+            std::wstring err;
+            code = static_cast<DWORD>(PerformElevatedInstall(job->desktop, job->startMenu, job->autoMic, err));
+            CoUninitialize();
+        }
+        PostMessageW(job->hwnd, WM_SETUP_DONE, code, 0);
+        delete job;
+        return 0;
     }
 
     RECT RcChkDesktop()   const { return { 24, 186, 504, 216 }; }
@@ -733,25 +837,29 @@ private:
         else if (PtInRect(&RcBtnInstall(), pt))   { RunInstallFlow(); }
     }
 
+    // The window stays responsive: the (elevated) install runs on a worker thread and reports back
+    // with WM_SETUP_DONE while a timer animates the progress bar.
     void RunInstallFlow() {
         m_installing = true;
-        m_progress = 0.20f;
+        m_progress = 0.08f;
         m_statusText = L"Kurulum hazırlanıyor... Lütfen yönetici iznini onaylayın.";
         InvalidateRect(m_hwnd, nullptr, FALSE);
         UpdateWindow(m_hwnd);
 
-        wchar_t selfPath[MAX_PATH]{};
-        GetModuleFileNameW(nullptr, selfPath, MAX_PATH);
-        std::wstring args = L"--do-install ";
-        args += (m_mkDesktop ? L"1 " : L"0 ");
-        args += (m_mkStartMenu ? L"1 " : L"0 ");
-        args += (m_autoMic ? L"1" : L"0");
+        auto* job = new InstallJob();
+        job->hwnd = m_hwnd;
+        job->desktop = m_mkDesktop;
+        job->startMenu = m_mkStartMenu;
+        job->autoMic = m_autoMic;
 
-        DWORD exitCode = 1;
-        if (IsUserAnAdmin()) {
-            std::wstring err;
-            exitCode = static_cast<DWORD>(PerformElevatedInstall(m_mkDesktop, m_mkStartMenu, m_autoMic, err));
-        } else {
+        if (!IsUserAnAdmin()) {
+            wchar_t selfPath[MAX_PATH]{};
+            GetModuleFileNameW(nullptr, selfPath, MAX_PATH);
+            std::wstring args = L"--do-install ";
+            args += (m_mkDesktop ? L"1 " : L"0 ");
+            args += (m_mkStartMenu ? L"1 " : L"0 ");
+            args += (m_autoMic ? L"1" : L"0");
+
             SHELLEXECUTEINFOW sei{ sizeof(sei) };
             sei.fMask = SEE_MASK_NOCLOSEPROCESS;
             sei.hwnd = m_hwnd;
@@ -759,24 +867,31 @@ private:
             sei.lpFile = selfPath;
             sei.lpParameters = args.c_str();
             sei.nShow = SW_HIDE;
-            if (!ShellExecuteExW(&sei)) {
+            if (!ShellExecuteExW(&sei) || !sei.hProcess) {
+                delete job;
                 m_installing = false;
                 m_progress = 0.0f;
-                m_statusText = L"Kurulum iptal edildi.";
+                m_statusText = L"Kurulum iptal edildi (yönetici izni verilmedi).";
                 InvalidateRect(m_hwnd, nullptr, FALSE);
                 return;
             }
-            if (sei.hProcess) {
-                m_progress = 0.55f;
-                m_statusText = L"notbas kuruluyor ve ses motoru mikrofona bağlanıyor...";
-                InvalidateRect(m_hwnd, nullptr, FALSE);
-                UpdateWindow(m_hwnd);
-                WaitForSingleObject(sei.hProcess, 60000);
-                GetExitCodeProcess(sei.hProcess, &exitCode);
-                CloseHandle(sei.hProcess);
-            }
+            job->hProcess = sei.hProcess;
         }
 
+        m_progress = 0.25f;
+        m_statusText = m_installedVersion.empty()
+            ? L"notbas kuruluyor ve ses motoru mikrofona bağlanıyor..."
+            : L"notbas yükseltiliyor, ses motoru güncelleniyor ve mikrofona bağlanıyor...";
+        SetTimer(m_hwnd, TIMER_PROGRESS, 30, nullptr);
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+
+        HANDLE hThread = CreateThread(nullptr, 0, InstallThread, job, 0, nullptr);
+        if (hThread) CloseHandle(hThread);
+        else InstallThread(job);
+    }
+
+    void OnInstallFinished(DWORD exitCode) {
+        KillTimer(m_hwnd, TIMER_PROGRESS);
         m_installing = false;
         if (exitCode == 0) {
             ConfigureUserAutostart(m_autostart);
@@ -784,15 +899,14 @@ private:
             if (m_launchAfter) {
                 ShellExecuteW(nullptr, L"open", INST_EXE_PATH, nullptr, INSTALL_DIR, SW_SHOWNORMAL);
                 DestroyWindow(m_hwnd);
-            } else {
-                m_statusText = L"✓ Kurulum tamamlandı! Masaüstünden notbas'ı başlatabilirsiniz.";
-                InvalidateRect(m_hwnd, nullptr, FALSE);
+                return;
             }
+            m_statusText = L"✓ Kurulum tamamlandı! Masaüstünden notbas'ı başlatabilirsiniz.";
         } else {
             m_progress = 0.0f;
-            m_statusText = L"Kurulum sırasında hata oluştu (Kod: " + std::to_wstring(exitCode) + L").";
-            InvalidateRect(m_hwnd, nullptr, FALSE);
+            m_statusText = DescribeInstallError(exitCode);
         }
+        InvalidateRect(m_hwnd, nullptr, FALSE);
     }
 
     void OnPaint() {
@@ -836,8 +950,8 @@ private:
                 g.DrawString(L"N", -1, &fTitle, Gdiplus::RectF(24, 20, 44, 44), &sfC, &whiteBr);
             }
 
-            g.DrawString(L"notbas v2 Kurulum Sihirbazı", -1, &fTitle, Gdiplus::PointF(80, 18), &whiteBr);
-            g.DrawString(L"Sanal Mikrofonsuz  •  MIT Lisanslı Yerel Ses & Bas Stüdyosu", -1, &fSub, Gdiplus::PointF(81, 44), &subBr);
+            g.DrawString(L"notbas v3 Kurulum Sihirbazı", -1, &fTitle, Gdiplus::PointF(80, 18), &whiteBr);
+            g.DrawString(L"Sürüm " NOTBAS_VERSION_WSTR L"  •  Sanal Mikrofonsuz  •  Bas, Efekt & Ses Değiştirici", -1, &fSub, Gdiplus::PointF(81, 44), &subBr);
 
             Gdiplus::Color cardBg(255, 20, 28, 47);
             Gdiplus::Color cardBr(255, 38, 51, 77);
@@ -875,7 +989,10 @@ private:
             RECT ri = RcBtnInstall(), rc = RcBtnCancel();
             FillRoundRect(g, static_cast<float>(ri.left), static_cast<float>(ri.top), static_cast<float>(ri.right - ri.left), static_cast<float>(ri.bottom - ri.top), 11,
                 m_hoverId == 1 ? Gdiplus::Color(255, 5, 150, 105) : Gdiplus::Color(255, 16, 185, 129));
-            g.DrawString(m_installing ? L"Kuruluyor..." : L"✓   Kur ve Başlat", -1, &fBtn,
+            const wchar_t* installLabel = m_installing ? L"Kuruluyor..."
+                : m_installedVersion.empty() ? L"✓   Kur ve Başlat"
+                : (m_installedVersion == NOTBAS_VERSION_WSTR) ? L"↻   Yeniden Kur ve Başlat" : L"⬆   Yükselt ve Başlat";
+            g.DrawString(installLabel, -1, &fBtn,
                 Gdiplus::RectF(static_cast<float>(ri.left), static_cast<float>(ri.top), static_cast<float>(ri.right - ri.left), static_cast<float>(ri.bottom - ri.top)),
                 &sfC, &whiteBr);
 
@@ -900,6 +1017,7 @@ private:
     HICON m_hSmallIcon = nullptr;
     Gdiplus::Image* m_pLogoImg = nullptr;
     std::wstring m_detectedMic;
+    std::wstring m_installedVersion;
     std::wstring m_statusText;
     float m_progress = 0.0f;
     int m_hoverId = 0;
